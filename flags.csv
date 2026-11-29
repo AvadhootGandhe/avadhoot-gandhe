@@ -1,0 +1,14 @@
+station_id,channel,start_utc,end_utc,issue,action,note
+S01,temp_c,2025-03-01 00:00,2025-04-11 23:50,site colder or warmer than neighbours,keep,"Daytime temperature runs -10.3 C against neighbouring stations (daily -14 to -6 C, changing with the weather rather than in a sensor-like step); real site climate."
+S02,pressure_hpa,2025-03-21 17:20,2025-04-11 23:50,calibration offset (step),correct,"Pressure reads 6.4 hPa too high against neighbouring stations from 2025-03-21 17:20 UTC, steady over 21 days; subtract 6.4 hPa for readings in this window."
+S03,temp_c,2025-03-05 14:20,2025-03-05 14:20,error code value,exclude,Isolated reading of -40 C (a common sensor error code) while surrounding readings were about -3.5 C; treat as missing.
+S03,temp_c,2025-03-12 03:40,2025-03-12 03:40,error code value,exclude,Isolated reading of 85 C (a common sensor error code) while surrounding readings were about 7.3 C; treat as missing.
+S03,temp_c,2025-03-18 06:00,2025-03-21 14:00,stuck sensor,exclude,Temperature stuck at exactly 6.5 C for 80.2 h (481 rows) while neighbouring stations varied (std 5.41).
+S03,temp_c,2025-04-02 22:10,2025-04-02 22:10,error code value,exclude,Isolated reading of -40 C (a common sensor error code) while surrounding readings were about 8.6 C; treat as missing.
+S03,temp_c,2025-04-08 09:50,2025-04-08 09:50,error code value,exclude,Isolated reading of 85 C (a common sensor error code) while surrounding readings were about 0.7 C; treat as missing.
+S04,rain_mm,2025-03-29 00:00,2025-04-02 16:30,rain gauge blocked,exclude,"Gauge recorded 0.0 mm on 2 rainy days when nearby stations got a median of 29.9 mm, then released 33.4 mm within 30 minutes at 2025-04-02 16:10 UTC when it was cleared, so both the totals and the timing of rain here are wrong."
+S05,rh_pct,2025-03-07 09:00,2025-03-11 00:00,humidity sensor saturated,exclude,"Humidity stuck at or above 99.5% for 87 h with 451 readings above 100% (max 105%) and no rain nearby, so the sensor is saturated or wet."
+S06,all,2025-03-24 10:10,2025-04-11 17:50,"clock suspect, not verified",exclude,"Timestamps look shifted but the two independent clock checks do not agree (no GPS time, sun says -6.00 h), so the true time of these rows is unknown."
+S07,wind_kmh,2025-03-26 18:30,2025-04-11 23:50,wind speed scale change,exclude,"Wind speed reads 0.24 times the neighbours' from 2025-03-26 18:30 UTC against 1.02 otherwise, a factor of 4.22 that matches no unit or is not steady, so it cannot be corrected."
+S08,all,2025-03-16 14:00,2025-03-18 01:30,missing data,exclude,"No records for 35.7 h (214 rows missing); the gap is reported, not filled in."
+S08,all,2025-04-05 00:00,2025-04-05 23:50,repeated block of data,correct,"144 rows stamped 2025-04-05 were appended after 2025-04-11 23:50 and are identical to the original rows, so drop the copy."

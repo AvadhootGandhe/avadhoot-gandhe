@@ -1,0 +1,5 @@
+# data pack: never commit
+*.zip
+.venv/
+__pycache__/
+

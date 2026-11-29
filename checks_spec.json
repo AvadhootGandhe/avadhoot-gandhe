@@ -1,0 +1,3410 @@
+{
+  "_about": "QC check spec for 10-minute weather-station packs. Each column has three lists matching the brief's actions: 'correct' (systematic, estimable error with a repair recipe), 'exclude' (unreliable, cannot be repaired) and 'keep' (looks odd but is real). Exclude/correct issues may also be downgraded to keep by their keep_if conditions. JSON has no comments, so 'why' fields are the comments.",
+  "_how_to_use": [
+    "Load this file; for each station run columns.timestamp_utc first, apply verified time corrections, then run universal_checks + per-column checks, then cross_channel, then metadata.",
+    "Each issue names a detect.method from 'methods'; implement each method once as a function taking (series, context, params).",
+    "Thresholds live in params/config only; never hardcode station IDs, dates or counts.",
+    "'seen_in_pack' is documentation of the training pack only and must never be read by code.",
+    "note_template is a Python str.format string filled from the detector's evidence dict.",
+    "Free-text 'test' strings in detect.params (20 issues) and string references like 'U05' or 'per column' (resolve to that column's params) must be implemented by hand; they are not machine-evaluated expressions."
+  ],
+  "version": "1.0",
+  "conventions": {
+    "action_values": [
+      "exclude",
+      "correct",
+      "keep"
+    ],
+    "decision_order": [
+      "1. 'keep' list entries are their own detectors: write keep when detect fires AND every condition in keep_requires is true.",
+      "2. For 'exclude'/'correct' issues: if any keep_if condition is true -> action = keep (it looked odd, evidence says real).",
+      "3. Else if the issue is in a 'correct' list AND every correction.validate condition passes -> action = correct.",
+      "4. Else if in a 'correct' list but validation fails -> action = fallback_action (exclude) and use fallback_note_template if present.",
+      "5. Else (issue in an 'exclude' list) -> action = exclude."
+    ],
+    "default_when_unsure": "exclude",
+    "why_default_exclude": "A wrong 'correct' silently damages the climate summary; a wrong 'exclude' only loses coverage.",
+    "pipeline_order": [
+      "structure_checks",
+      "parse_and_normalise",
+      "timestamp_checks",
+      "apply_verified_time_corrections",
+      "universal_and_column_checks",
+      "cross_channel_checks",
+      "peer_checks",
+      "metadata_checks",
+      "merge_into_episodes",
+      "collapse_root_causes",
+      "write_flags_csv"
+    ],
+    "why_time_first": "A clock error makes every other channel look wrong against peers and against the sun; fixing time first prevents dozens of false flags.",
+    "suppression_rule": "Inside a window covered by an accepted time correction, recompute all other checks on corrected timestamps; drop candidates that disappear.",
+    "episode_merge": {
+      "rule": "Merge candidates with the same station, channel and issue id if separated by <= max_gap_rows rows.",
+      "max_gap_rows": 6,
+      "why": "One fault should be one row in flags.csv, not hundreds."
+    },
+    "root_cause_collapse": {
+      "rule": "If >= min_channels channels at one station are flagged in overlapping windows by the same root cause (time, logger power, gap), write one row with channel='all'.",
+      "min_channels": 3,
+      "why": "The coordinator needs one decision per cause, not seven."
+    },
+    "day_night_rule": "Day/night always comes from computed solar elevation at the station's (GPS) position, never from clock hour. 00:00 UTC can be afternoon locally.",
+    "maintenance_log_role": "evidence_only: used to locate candidate change dates and enrich notes; never triggers a flag by itself.",
+    "gaps_rule": "Never interpolate. Missing rows are reported, not filled.",
+    "flags_csv_columns": [
+      "station_id",
+      "channel",
+      "start_utc",
+      "end_utc",
+      "issue",
+      "action",
+      "note"
+    ],
+    "time_format_out": "%Y-%m-%d %H:%M",
+    "output": {
+      "file": "flags.csv",
+      "location": "current working directory (where the command is run), not the pack folder",
+      "run": "python check.py <pack_dir>",
+      "why": "Brief: one command, pack folder as the only argument, flags.csv written where you run it."
+    },
+    "channel_rule": "Write exactly one channel per row: the column name for column issues, 'all' for timestamp/logger/time issues, 'metadata' for stations.csv/GPS position issues. Brief allows only a data column name, 'all' or 'metadata'.",
+    "keep_semantics": "Brief: keep = looks odd but is real. A keep row is written only when something would look odd to a reviewer (a detector fired) AND independent evidence (peers, physics, other channels) shows it is real. Never write keep for normal data.",
+    "keep_row_rules": {
+      "one_row_per_event": "Merge keep candidates per station+channel+event (gap <= episode_merge.max_gap_rows); a network-wide storm gives one keep row per station where something looked odd, not one per spike.",
+      "min_oddness": "Only write keep if the anomaly reaches the detector threshold (e.g. |z| >= peer.z_flag); corroborated but unremarkable data gets no row.",
+      "precedence": "keep and exclude/correct may coexist for one station+channel; exclude/correct rows take precedence on the rows they cover, and the keep note must not claim those rows.",
+      "dedupe_with_overrides": "If an exclude/correct candidate is downgraded by keep_if and a 'keep' list entry covers the same window, write one keep row using the 'keep' entry's note."
+    },
+    "metadata_fallback_rule": "If a metadata correction cannot be validated, action = exclude: the metadata value is not trusted, and checks that need it are skipped for that station (stated in the note). Never 'keep', which would claim it is real."
+  },
+  "config": {
+    "interval_min_default": 10,
+    "interval_source": "stations.csv logger_interval_min if present, else the modal timestamp difference.",
+    "peer": {
+      "min_peers": 4,
+      "reference": "median of all other stations at the same timestamp, after the channel's adjustment",
+      "robust_scale": "1.4826 * MAD",
+      "mad_window_days": 7,
+      "z_flag": 4.0,
+      "corroboration_fraction": 0.5,
+      "lag_tolerance_min": 180,
+      "why": "Peers are the main independent evidence telling a real event from a fault.",
+      "selection": {
+        "wind_kmh": {
+          "mode": "nearest",
+          "k": 3,
+          "max_distance_km": 60,
+          "max_elevation_diff_m": 400,
+          "fallback": "whole network if fewer than 2 qualify, and lower confidence"
+        },
+        "rain_mm": {
+          "mode": "nearest",
+          "k": 3,
+          "max_distance_km": 60,
+          "max_elevation_diff_m": 400,
+          "fallback": "whole network if fewer than 2 qualify, and lower confidence"
+        },
+        "temp_c": {
+          "mode": "weighted",
+          "weight": "1/(distance_km+10) * exp(-|elevation_diff_m|/500)"
+        },
+        "rh_pct": {
+          "mode": "weighted",
+          "weight": "1/(distance_km+10) * exp(-|elevation_diff_m|/500)"
+        },
+        "wind_dir_deg": {
+          "mode": "nearest",
+          "k": 3,
+          "max_distance_km": 60,
+          "max_elevation_diff_m": 400
+        },
+        "pressure_hpa": {
+          "mode": "all"
+        },
+        "ghi_wm2": {
+          "mode": "all"
+        },
+        "why": "Downslope winds and showers are local; fronts take 1-3 h to cross the network north to south. Distances/elevations come from stations.csv (GPS position if MD_C01 chose it)."
+      }
+    },
+    "adjustments": {
+      "temp_c": "Daytime (solar elevation >= 10 deg): subtract a lapse-rate term fitted across stations (temp ~ a + b*elevation_m, robust). Night: compare each station's deviation from its own 7-day diurnal baseline instead, because inversions make high sites warmer than low ones.",
+      "pressure_hpa": "compare anomalies: x - rolling_median(x, 7 days) per station; never compare raw sea-level-reduced values",
+      "wind_kmh": "compare ratio station/peer_median on rows where peer_median >= 5 km/h",
+      "rh_pct": "compare dew point (from temp_c and rh_pct) rather than RH",
+      "rain_mm": "compare event totals and wet-interval counts, not 10-minute values",
+      "ghi_wm2": "compare clearness index k = ghi / clear_sky_ghi on rows with solar elevation >= 10 deg",
+      "wind_dir_deg": "circular difference to the circular mean of peers on rows where speed >= 5 km/h"
+    },
+    "solar": {
+      "algorithm": "NOAA solar position (declination, equation of time, hour angle) from UTC time and GPS lat/lon",
+      "day_elev_deg": 5,
+      "night_elev_deg": -2,
+      "clear_sky_model": "Haurwitz scaled for elevation: GHI_cs = 1098 * cos(z) * exp(-0.057 / cos(z)) * (1 + 0.08 * elevation_m/1000) for cos(z) > 0",
+      "timing_tolerance_min": 30,
+      "clear_sky_why": "Thinner, drier air at altitude gives ~7-10% more irradiance per km; the sea-level model would falsely flag mountain sites."
+    },
+    "physics": {
+      "barometric_expected_hpa": "1013.25 * (1 - 2.25577e-5 * elevation_m) ** 5.25588",
+      "dew_point_c": "Magnus: g = ln(rh/100) + 17.62*T/(243.12+T); Td = 243.12*g/(17.62-g)",
+      "hpa_per_kpa": 10.0,
+      "hpa_per_inhg": 33.8639,
+      "hpa_per_mmhg": 1.33322,
+      "kmh_per_ms": 3.6,
+      "kmh_per_knot": 1.852,
+      "kmh_per_mph": 1.609344,
+      "mm_per_inch": 25.4
+    },
+    "global_sentinels": [
+      -9999,
+      -999,
+      -99.9,
+      -99,
+      999,
+      999.9,
+      9999,
+      65535,
+      32767,
+      -32768,
+      255
+    ],
+    "known_scale_factor_tolerance": 0.15,
+    "terrain_class": {
+      "rule": "high if elevation_m - median(network elevation_m) > 600 else low",
+      "why": "Mountain sites differ systematically (colder by day, sometimes warmer at night, windier, snowier); computed from stations.csv so it works on any pack."
+    },
+    "local_timezone": {
+      "default": "America/Denver",
+      "source": "config, or inferred from longitude (round(lon/15) h) if no IANA zone given",
+      "why": "Loggers are often reset to local wall-clock time (with DST) after power loss."
+    },
+    "region_notes": {
+      "_role": "Documentation only; code never reads this.",
+      "region": "All 8 training stations lie on the Colorado Front Range, Castle Rock to Fort Collins (~135 km N-S); S01 subalpine (~2900 m), S02/S04 foothill edge, rest plains.",
+      "facts": [
+        "Chinook/downslope windstorms: strong gusts, warming and drying at foothill/mountain sites while plains stay calm.",
+        "Arctic fronts: plains 10-20 C colder than foothills; arrive north first, 1-3 h lag to the south.",
+        "Night inversions: high sites can be warmer than plains on calm clear nights.",
+        "Upslope snow (March is Denver's snowiest month): gauge undercatch, delayed melt, snow-covered sensors.",
+        "RH 5-15% is normal in downslope wind and sunny afternoons.",
+        "Clear-sky irradiance rises ~7-10% per km of elevation.",
+        "Station pressure ~850 hPa (plains) to ~720 hPa (S01); sea-level reduction unreliable, use anomalies.",
+        "Local time MST (UTC-7), MDT (UTC-6) from 9 Mar 2025."
+      ]
+    }
+  },
+  "conditions": {
+    "peers_corroborate": "At least corroboration_fraction of usable peers (>= min_peers) show an anomaly of the same sign and at least half the magnitude within +/- lag_tolerance_min.",
+    "site_climate_constant": "The station's offset or ratio to peers is stable across the whole record (no change point found by step_detect); treat as genuine site climate or exposure.",
+    "saturated_context": "Rain > 0 at this station or >= 50% of peers within 1 h, OR clearness index < 0.3, OR >= 50% of peers have rh >= 97.",
+    "storm_coherent": "Pressure falls >= 2 hPa in 3 h AND wind or rain rises at the same station AND peers show the same within lag tolerance.",
+    "repeating_azimuth_shading": "The same GHI dip recurs at the same solar azimuth (+/- 3 deg) on >= 3 clear days.",
+    "gps_and_solar_agree": "|gps_offset - solar_lag| <= timing_tolerance_min.",
+    "offset_stable": "Daily medians of the post-change residual have std <= 0.5 * |offset| and at least 2 full days of data.",
+    "ratio_stable": "Daily medians of the post-change ratio have coefficient of variation <= 0.2 and at least 2 full days of data.",
+    "matches_known_factor": "|observed_factor - known_factor| / known_factor <= known_scale_factor_tolerance for one factor in the issue's candidate list.",
+    "residual_after_fix_small": "After applying the correction, |median peer residual| over the window <= half the channel's step_min_abs.",
+    "peers_calm": ">= 70% of usable peers have wind_kmh < 5 for >= 80% of the window.",
+    "humid_cloudy_context": "rh_pct >= 85 AND clearness index <= 0.4 (or night) during the window; supports a real local shower.",
+    "short_duration": "Window length <= 6 rows (1 h).",
+    "network_dull": ">= 50% of usable peers also have daily clearness <= 0.3 the same day.",
+    "dry_air_network": ">= 50% of usable peers also have rh_pct <= 20 within +/- lag_tolerance_min.",
+    "calm_wind": "wind_kmh < 5 for >= 80% of the window.",
+    "night_calm_clear": "Solar elevation < night_elev_deg AND wind_kmh < 8 AND the preceding afternoon's clearness >= 0.6.",
+    "cold_front_propagates": "The low stations' drop of >= 8 C starts at the northernmost low stations first and reaches the rest within lag_tolerance_min, while high stations stay warmer.",
+    "chinook_signature": "At this station within 3 h: wind_kmh >= 40 AND temp_c rises >= 5 C AND rh_pct falls >= 20 points. Channels agreeing is independent evidence; no peer corroboration needed (downslope storms are local).",
+    "prior_snow_context": "In the preceding 48 h: temp_c <= 0 for >= 6 h together with rh_pct >= 85 or clearness <= 0.3 (likely snowfall).",
+    "freezing_precip": "temp_c <= 0 and rh_pct >= 85 and clearness <= 0.3 while nearby peers record precipitation.",
+    "offset_matches_local_time": "|clock offset - UTC offset of the local time zone on that date| <= 5 min (zone from config.local_timezone; DST-aware). Names the cause; supporting evidence only."
+  },
+  "methods": {
+    "parse_numeric": {
+      "algorithm": "Strip whitespace and unit suffixes; replace decimal comma; map NA, null, '', '--', 'nan' to NaN; record rows that still fail.",
+      "params": [
+        "unit_suffixes"
+      ]
+    },
+    "range": {
+      "algorithm": "Flag rows where value < min or value > max.",
+      "params": [
+        "min",
+        "max"
+      ]
+    },
+    "expected_range": {
+      "algorithm": "Compute an expected value from physics (e.g. barometric pressure for the elevation) and flag |value - expected| > tol.",
+      "params": [
+        "expected",
+        "tol"
+      ]
+    },
+    "sentinel": {
+      "algorithm": "Flag value exactly in (global_sentinels + column sentinels) where the run of that exact value is <= max_run rows AND |value - rolling_median(window_rows)| > min_jump. Isolation separates a code from a real reading.",
+      "params": [
+        "column_sentinels",
+        "max_run",
+        "window_rows",
+        "min_jump"
+      ]
+    },
+    "flat_run": {
+      "algorithm": "Find runs where |diff| <= eps for >= min_rows consecutive rows. Skip runs whose value is in exempt_values or that fall in exempt_context. Require peers' std over the same window >= peer_min_std (so a genuinely calm/flat period at all stations is not flagged).",
+      "params": [
+        "eps",
+        "min_rows",
+        "exempt_values",
+        "exempt_context",
+        "peer_min_std"
+      ]
+    },
+    "pinned_bound": {
+      "algorithm": "Per rolling window_rows, fraction of rows with value >= bound_hi (or <= bound_lo). Flag windows where the fraction >= min_fraction and the context condition is false.",
+      "params": [
+        "bound_hi",
+        "bound_lo",
+        "window_rows",
+        "min_fraction",
+        "unless"
+      ]
+    },
+    "hampel": {
+      "algorithm": "Rolling median and 1.4826*MAD over window_rows centred; flag |x - median| > n_sigma * scale (scale floored at min_scale).",
+      "params": [
+        "window_rows",
+        "n_sigma",
+        "min_scale"
+      ]
+    },
+    "rate_of_change": {
+      "algorithm": "Flag |x[t] - x[t-1]| > max_step where the two rows are exactly one interval apart.",
+      "params": [
+        "max_step"
+      ]
+    },
+    "spike": {
+      "algorithm": "Candidate if hampel OR rate_of_change flags, and the value returns to within n_sigma of the median within return_rows.",
+      "params": [
+        "hampel",
+        "rate_of_change",
+        "return_rows"
+      ]
+    },
+    "peer_residual": {
+      "algorithm": "residual = adjusted(x) - peer_reference; z = residual / robust_scale over mad_window_days. Produces evidence for other methods; never flags alone.",
+      "params": [
+        "adjustment",
+        "z_flag"
+      ]
+    },
+    "step_detect": {
+      "algorithm": "On daily medians of peer_residual, binary segmentation with a CUSUM statistic. Accept a change point if |mean_after - mean_before| >= max(k_mad * MAD, step_min_abs) and both segments >= min_segment_days. If a maintenance-log date exists for the station/channel, test it first and report agreement in the note. Refine the change time to 10-minute resolution by minimising the squared error of a two-level fit within +/- 1 day.",
+      "params": [
+        "k_mad",
+        "step_min_abs",
+        "min_segment_days"
+      ]
+    },
+    "drift_detect": {
+      "algorithm": "Theil-Sen slope of daily median peer residual over a window >= min_days; flag |slope * window_days| >= drift_min_abs and Mann-Kendall p < 0.01.",
+      "params": [
+        "min_days",
+        "drift_min_abs"
+      ]
+    },
+    "ratio_step": {
+      "algorithm": "Daily median of x / peer_median on rows where peer_median >= min_peer_value; run step_detect on log(ratio). observed_factor = ratio_before / ratio_after.",
+      "params": [
+        "min_peer_value",
+        "k_mad",
+        "min_segment_days"
+      ]
+    },
+    "variance_change": {
+      "algorithm": "Rolling std of the first difference (high-pass) over 1 day; flag days where it is > hi_mult or < lo_mult times the station's median daily value and peers do not show the same change.",
+      "params": [
+        "hi_mult",
+        "lo_mult"
+      ]
+    },
+    "resolution_change": {
+      "algorithm": "Per day, the smallest non-zero |diff| (quantum). Flag days where the quantum changes by a factor >= 5 from the station median.",
+      "params": [
+        "factor"
+      ]
+    },
+    "quantisation": {
+      "algorithm": "Check value / tip_mm is within 1e-6 of an integer for all non-zero values; report the best-fitting tip size from candidates.",
+      "params": [
+        "tip_candidates_mm"
+      ]
+    },
+    "monotonic_counter": {
+      "algorithm": "Fraction of diffs >= 0 is >= 0.98, with occasional large negative resets; implies cumulative counter.",
+      "params": [
+        "min_monotonic_fraction"
+      ]
+    },
+    "fraction_scale": {
+      "algorithm": "Over a window of >= 1 day, max(x) <= 1.2 while peers' max >= 20.",
+      "params": [
+        "max_value",
+        "peer_min"
+      ]
+    },
+    "circular_residual": {
+      "algorithm": "d = ((x - peer_circ_mean + 180) mod 360) - 180 on rows with speed >= min_speed; daily circular mean of d; run step_detect on it.",
+      "params": [
+        "min_speed",
+        "step_min_abs"
+      ]
+    },
+    "ts_parse": {
+      "algorithm": "Try strict ISO 8601 (with or without T, Z or +00:00), then epoch seconds, then day/month vs month/day resolved by which gives a monotonic 10-minute series. Record failures.",
+      "params": [
+        "accepted_formats"
+      ]
+    },
+    "ts_duplicates": {
+      "algorithm": "Group rows by timestamp; for groups of size > 1 compare all data columns with NaN-equal; label identical or conflicting.",
+      "params": []
+    },
+    "ts_backward_jump": {
+      "algorithm": "Flag i where t[i] < t[i-1]; jump_size = t[i-1] - t[i] + interval.",
+      "params": []
+    },
+    "ts_gap": {
+      "algorithm": "Flag consecutive rows where t[i] - t[i-1] > interval; missing_rows = diff/interval - 1.",
+      "params": [
+        "min_missing_rows"
+      ]
+    },
+    "ts_off_grid": {
+      "algorithm": "Flag timestamps where (minutes since midnight) mod interval != 0 or seconds != 0.",
+      "params": [
+        "snap_tolerance_s"
+      ]
+    },
+    "ts_block_compare": {
+      "algorithm": "For an appended or duplicated block, align with the earlier rows of the same timestamps and compute the fraction of identical rows and the max abs difference per channel.",
+      "params": [
+        "identical_fraction"
+      ]
+    },
+    "gps_clock_offset": {
+      "algorithm": "Parse valid RMC sentences (checksum OK, status A) into UTC datetime from time+date fields. offset = logger_timestamp - gps_utc. Rolling median over 5 sentences; segment by step_detect on offset with step_min_abs = 5 min. Report each segment's median offset, std and count.",
+      "params": [
+        "min_sentences",
+        "max_std_min",
+        "step_min_abs_min"
+      ]
+    },
+    "solar_phase": {
+      "algorithm": "Per day, cross-correlate measured GHI with clear-sky GHI at the station position over lags -14h..+14h in 10-minute steps; take the lag maximising correlation; median lag per segment. Only days with correlation >= 0.7 count.",
+      "params": [
+        "max_lag_h",
+        "min_corr",
+        "min_days"
+      ]
+    },
+    "clear_sky_ceiling": {
+      "algorithm": "Flag rows with solar elevation >= min_elev and ghi > mult * clear_sky_ghi + add_wm2.",
+      "params": [
+        "min_elev",
+        "mult",
+        "add_wm2"
+      ]
+    },
+    "dew_point_check": {
+      "algorithm": "Compute dew point from temp_c and rh_pct; flag Td > T + tol.",
+      "params": [
+        "tol"
+      ]
+    },
+    "nmea_checksum": {
+      "algorithm": "XOR of all characters between '$' and '*' equals the two hex digits after '*'.",
+      "params": []
+    },
+    "gps_position": {
+      "algorithm": "Convert ddmm.mmmm / dddmm.mmmm with N/S/E/W signs; median position of valid fixes; haversine distance to stations.csv; jitter = 95th percentile distance from median.",
+      "params": [
+        "max_distance_m",
+        "max_altitude_diff_m"
+      ]
+    },
+    "missing_run": {
+      "algorithm": "Runs of NaN in one channel while the row (timestamp) exists and other channels have values; flag runs >= min_rows.",
+      "params": [
+        "min_rows"
+      ]
+    },
+    "schema_check": {
+      "algorithm": "Discover files by pattern (data/*.csv, gps/*.nmea, stations.csv, maintenance_log.*); map headers case-insensitively through column_aliases; report missing/extra columns and files, stations present in one source but not another, and empty files. Never crash: skip what is missing and record it.",
+      "params": [
+        "expected_columns",
+        "column_aliases"
+      ]
+    }
+  },
+  "universal_checks": [
+    {
+      "id": "U01",
+      "issue": "unparseable_value",
+      "bucket": "exclude",
+      "why": "Text, empty or malformed cells cannot be used and often mark logger write errors.",
+      "detect": {
+        "method": "parse_numeric",
+        "params": {
+          "unit_suffixes": [
+            "C",
+            "%",
+            "hPa",
+            "km/h",
+            "mm",
+            "W/m2",
+            "deg"
+          ]
+        }
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "high",
+      "note_template": "{n} unparseable values (e.g. '{example}') between {start} and {end}."
+    },
+    {
+      "id": "U02",
+      "issue": "sentinel_value",
+      "bucket": "exclude",
+      "why": "Loggers write fixed codes (-999, 9999, sensor defaults) when a reading fails; they are not measurements.",
+      "detect": {
+        "method": "sentinel",
+        "params": {
+          "max_run": 6,
+          "window_rows": 13
+        }
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "high",
+      "note_template": "Isolated value {value} (known error code) {jump:.1f} away from surrounding readings; treat as missing."
+    },
+    {
+      "id": "U03",
+      "issue": "physically_impossible",
+      "bucket": "exclude",
+      "why": "Values outside physical limits cannot be real weather and indicate sensor or wiring faults.",
+      "detect": {
+        "method": "range",
+        "params": "per column"
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "high",
+      "note_template": "{n} values outside the physical range [{min}, {max}] {unit}, extreme {value}."
+    },
+    {
+      "id": "U04",
+      "issue": "stuck_sensor",
+      "bucket": "exclude",
+      "why": "A reading that stops changing while peers keep varying means the sensor or its input has frozen; the values carry no information.",
+      "detect": {
+        "method": "flat_run",
+        "params": "per column"
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "high",
+      "note_template": "Constant at {value} {unit} for {hours:.1f} h ({n} rows) while peers varied (std {peer_std:.2f})."
+    },
+    {
+      "id": "U05",
+      "issue": "spike",
+      "bucket": "exclude",
+      "why": "A short jump that returns to normal is usually electrical noise, unless other stations saw the same event.",
+      "detect": {
+        "method": "spike",
+        "params": "per column"
+      },
+      "fallback_action": "exclude",
+      "keep_if": [
+        "peers_corroborate",
+        "storm_coherent"
+      ],
+      "confidence": "medium",
+      "note_template": "Spike to {value} {unit} ({z:.1f} sigma) lasting {n} rows; {peers_agreeing}/{peers_total} peers saw it."
+    },
+    {
+      "id": "U06",
+      "issue": "level_shift_offset",
+      "bucket": "correct",
+      "why": "After a swap, recalibration or move, a sensor often reads a constant amount too high or low; a stable offset can be subtracted.",
+      "detect": {
+        "method": "step_detect",
+        "params": "per column"
+      },
+      "correction": {
+        "type": "additive_offset",
+        "formula": "x_corrected = x - offset for t >= change_time",
+        "estimate_from": "offset = median(residual after) - median(residual before), using >= 2 clean days each side excluding other flagged rows",
+        "validate": [
+          "offset_stable",
+          "residual_after_fix_small"
+        ]
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "medium",
+      "note_template": "Step of {offset:+.2f} {unit} vs peers from {start} (log: {log_ref}); subtract {offset:.2f}."
+    },
+    {
+      "id": "U07",
+      "issue": "linear_drift",
+      "bucket": "correct",
+      "why": "Ageing or fouling sensors drift slowly; a clean linear drift can be removed, a messy one cannot.",
+      "detect": {
+        "method": "drift_detect",
+        "params": "per column"
+      },
+      "correction": {
+        "type": "linear_detrend",
+        "formula": "x_corrected = x - slope * (t - t0)",
+        "estimate_from": "Theil-Sen slope of daily median peer residual",
+        "validate": [
+          "residual_after_fix_small"
+        ]
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "low",
+      "note_template": "Drift {slope_per_day:+.3f} {unit}/day vs peers over {days:.0f} days; detrended."
+    },
+    {
+      "id": "U08",
+      "issue": "scale_or_unit_change",
+      "bucket": "correct",
+      "why": "A replaced sensor may report in different units (m/s vs km/h, kPa vs hPa); a ratio step matching a known factor is exactly repairable.",
+      "detect": {
+        "method": "ratio_step",
+        "params": "per column"
+      },
+      "correction": {
+        "type": "multiplicative_or_affine",
+        "formula": "per column: see that column's unit candidates",
+        "estimate_from": "observed_factor = ratio_before / ratio_after",
+        "validate": [
+          "matches_known_factor",
+          "ratio_stable",
+          "residual_after_fix_small"
+        ]
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "medium",
+      "note_template": "Ratio to peers fell by x{observed_factor:.2f} from {start}, matches {factor_name} ({known_factor}); multiply by {known_factor}."
+    },
+    {
+      "id": "U09",
+      "issue": "noise_change",
+      "bucket": "exclude",
+      "why": "A sudden rise or collapse in short-term variability indicates a failing sensor or loose connection.",
+      "detect": {
+        "method": "variance_change",
+        "params": {
+          "hi_mult": 4.0,
+          "lo_mult": 0.2
+        }
+      },
+      "fallback_action": "exclude",
+      "keep_if": [
+        "peers_corroborate"
+      ],
+      "confidence": "low",
+      "note_template": "Short-term variability x{mult:.1f} the station's normal from {start}, peers unchanged."
+    },
+    {
+      "id": "U10",
+      "issue": "unexplained_peer_disagreement",
+      "bucket": "exclude",
+      "why": "A sustained large residual against peers with no step, drift or scale pattern cannot be explained or repaired.",
+      "detect": {
+        "method": "peer_residual",
+        "params": {
+          "z_flag": 4.0,
+          "min_rows": 36
+        }
+      },
+      "fallback_action": "exclude",
+      "keep_if": [
+        "peers_corroborate",
+        "site_climate_constant"
+      ],
+      "confidence": "low",
+      "note_template": "Off peers by {residual:+.2f} {unit} ({z:.1f} sigma) for {hours:.1f} h with no repairable pattern."
+    },
+    {
+      "id": "U11",
+      "issue": "resolution_change",
+      "bucket": "exclude",
+      "why": "A change in reporting precision often marks a firmware or sensor change; it is only flagged when it coincides with another issue, otherwise it is noted.",
+      "detect": {
+        "method": "resolution_change",
+        "params": {
+          "factor": 5
+        }
+      },
+      "fallback_action": "exclude",
+      "keep_if": [
+        "site_climate_constant"
+      ],
+      "confidence": "low",
+      "emit_only_if_overlaps_other_flag": true,
+      "note_template": "Reporting resolution changed from {q_before} to {q_after} {unit} at {start}."
+    },
+    {
+      "id": "U12",
+      "issue": "channel_missing_values",
+      "bucket": "exclude",
+      "why": "A sensor can drop out (blank cells) while the logger keeps writing rows; those periods have no data for that channel and must be reported, never interpolated.",
+      "detect": {
+        "method": "missing_run",
+        "params": {
+          "min_rows": 3
+        }
+      },
+      "fallback_action": "exclude",
+      "keep_if": [],
+      "confidence": "high",
+      "note_template": "{channel} blank for {hours:.1f} h ({n} rows) while other channels kept logging; not interpolated."
+    }
+  ],
+  "columns": {
+    "timestamp_utc": {
+      "inherits_universal": [],
+      "correct": [
+        {
+          "id": "TS_C01",
+          "issue": "duplicate_identical",
+          "why": "The same record written twice inflates counts and sums (e.g. rain) but no information is lost by dropping the copy.",
+          "detect": {
+            "method": "ts_duplicates",
+            "params": {}
+          },
+          "correction": {
+            "type": "drop_duplicates",
+            "formula": "keep first occurrence of each identical row",
+            "estimate_from": "exact equality",
+            "validate": [
+              "all data columns identical (NaN-equal)"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} exact duplicate rows; dropped copies.",
+          "applies_to_channel": "all"
+        },
+        {
+          "id": "TS_C02",
+          "issue": "out_of_order_rows",
+          "why": "Unsorted rows break rate-of-change, gap and run checks; sorting is lossless if timestamps are otherwise valid.",
+          "detect": {
+            "method": "ts_backward_jump",
+            "params": {}
+          },
+          "correction": {
+            "type": "sort",
+            "formula": "stable sort by timestamp",
+            "estimate_from": "n/a",
+            "validate": [
+              "no duplicates or conflicts created by sorting",
+              "not explained by a clock jump (TS_C04)"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} rows out of order; sorted.",
+          "applies_to_channel": "all"
+        },
+        {
+          "id": "TS_C03",
+          "issue": "repeated_block_identical",
+          "why": "A block re-sent after a transmission problem duplicates a day already present; if identical it is simply removed.",
+          "detect": {
+            "method": "ts_block_compare",
+            "params": {
+              "identical_fraction": 0.99
+            }
+          },
+          "correction": {
+            "type": "drop_block",
+            "formula": "remove the later copy of the block",
+            "estimate_from": "row-by-row comparison",
+            "validate": [
+              "identical fraction >= 0.99"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n}-row block for {day} appended after {last_ts}, identical to original; removed copy.",
+          "seen_in_pack": "S08: 144-row block stamped 2025-04-05 appended after 04-11 (content not yet compared).",
+          "applies_to_channel": "all"
+        },
+        {
+          "id": "TS_C04",
+          "issue": "clock_jump_offset",
+          "why": "A logger reboot or battery swap can reset the clock; every reading after it is stamped at the wrong time, which shifts the diurnal cycle and corrupts all comparisons.",
+          "detect": {
+            "method": "gps_clock_offset",
+            "params": {
+              "min_sentences": 6,
+              "max_std_min": 2,
+              "step_min_abs_min": 5
+            },
+            "confirm_with": {
+              "method": "solar_phase",
+              "params": {
+                "max_lag_h": 14,
+                "min_corr": 0.7,
+                "min_days": 2
+              }
+            }
+          },
+          "correction": {
+            "type": "time_shift",
+            "formula": "t_corrected = t_logger - offset for rows in the offset segment; then re-run TS duplicate/gap checks",
+            "estimate_from": "median(logger - GPS UTC) over the segment, rounded to the logging interval",
+            "validate": [
+              "gps_and_solar_agree",
+              "offset std <= max_std_min",
+              "after shifting, no duplicates conflict with the pre-jump rows"
+            ],
+            "supporting_evidence": [
+              "offset_matches_local_time"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "applies_to_channel": "all",
+          "note_template": "Logger clock {offset_h:+.2f} h vs GPS ({n} sentences) and {solar_lag_h:+.2f} h vs sun from {start}{cause}; shift timestamps by {shift_h:+.2f} h.",
+          "seen_in_pack": "S06: clock back 6 h at 2025-03-24 10:10 (battery swap); GPS offset -6.000 h on 435 sentences; GHI peak ~13.2 UTC vs expected ~19.1. Offset equals MDT (UTC-6; DST began 9 Mar 2025), explaining the volunteer's 'clock showed the right time'.",
+          "cause_template": ", matching local {zone_abbrev} (UTC{local_offset_h:+d}) so the logger was likely reset to local time"
+        },
+        {
+          "id": "TS_C05",
+          "issue": "whole_hour_offset_entire_record",
+          "why": "A logger set to local time or wrong timezone (or a DST change) puts the whole record or part of it a whole number of hours off.",
+          "detect": {
+            "method": "gps_clock_offset",
+            "params": {
+              "min_sentences": 6,
+              "max_std_min": 2,
+              "step_min_abs_min": 5
+            },
+            "confirm_with": {
+              "method": "solar_phase",
+              "params": {
+                "max_lag_h": 14,
+                "min_corr": 0.7,
+                "min_days": 2
+              }
+            }
+          },
+          "correction": {
+            "type": "time_shift",
+            "formula": "t_corrected = t_logger - round_hours(offset)",
+            "estimate_from": "median GPS offset",
+            "validate": [
+              "gps_and_solar_agree",
+              "offset within 5 min of a whole hour"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "applies_to_channel": "all",
+          "note_template": "Whole record {offset_h:+.0f} h off UTC per GPS and sun; shifted."
+        },
+        {
+          "id": "TS_C06",
+          "issue": "linear_clock_drift",
+          "why": "Cheap logger clocks drift by seconds to minutes per week; a linear drift is removable.",
+          "detect": {
+            "method": "gps_clock_offset",
+            "params": {
+              "min_sentences": 24,
+              "max_std_min": 1,
+              "step_min_abs_min": 5
+            }
+          },
+          "correction": {
+            "type": "time_warp",
+            "formula": "t_corrected = t_logger - (a + b*(t_logger - t0)), then snap to nearest interval",
+            "estimate_from": "Theil-Sen fit of offset vs time",
+            "validate": [
+              "total drift >= 2 min over record",
+              "fit residual std <= 1 min"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "applies_to_channel": "all",
+          "note_template": "Clock drifts {drift_min_per_day:+.2f} min/day vs GPS ({total_min:+.1f} min total); corrected."
+        },
+        {
+          "id": "TS_C07",
+          "issue": "nonstandard_timestamp_format",
+          "why": "Mixed formats (T/space, Z/+00:00, epoch) parse inconsistently and can silently misplace rows.",
+          "detect": {
+            "method": "ts_parse",
+            "params": {
+              "accepted_formats": [
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M:%SZ",
+                "%Y-%m-%dT%H:%M:%S%z",
+                "%Y-%m-%d %H:%M",
+                "epoch_s"
+              ]
+            }
+          },
+          "correction": {
+            "type": "normalise_format",
+            "formula": "parse with the matching format, convert to UTC",
+            "estimate_from": "format detection",
+            "validate": [
+              "unambiguous parse",
+              "result fits the 10-minute grid"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "emit_flag": false,
+          "note_template": "{n} timestamps in alternate format '{fmt}'; normalised.",
+          "applies_to_channel": "all"
+        },
+        {
+          "id": "TS_C08",
+          "issue": "off_grid_small",
+          "why": "Timestamps a few seconds off the 10-minute grid break joins between stations; snapping is safe when the offset is tiny.",
+          "detect": {
+            "method": "ts_off_grid",
+            "params": {
+              "snap_tolerance_s": 60
+            }
+          },
+          "correction": {
+            "type": "snap_to_grid",
+            "formula": "round timestamp to nearest interval",
+            "estimate_from": "n/a",
+            "validate": [
+              "offset <= snap_tolerance_s",
+              "no duplicates created"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} timestamps up to {max_s:.0f} s off the grid; snapped.",
+          "applies_to_channel": "all"
+        }
+      ],
+      "exclude": [
+        {
+          "id": "TS_E01",
+          "issue": "unparseable_timestamp",
+          "why": "A row with no usable time cannot be placed or compared.",
+          "detect": {
+            "method": "ts_parse",
+            "params": {}
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "applies_to_channel": "all",
+          "note_template": "{n} rows with unparseable timestamp (e.g. '{example}')."
+        },
+        {
+          "id": "TS_E02",
+          "issue": "duplicate_conflicting",
+          "why": "Two different readings for one time: there is no way to know which is right.",
+          "detect": {
+            "method": "ts_duplicates",
+            "params": {}
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "applies_to_channel": "all",
+          "note_template": "{n} timestamps with conflicting duplicate rows (often a clock jump); both versions excluded unless resolved by TS_C04."
+        },
+        {
+          "id": "TS_E03",
+          "issue": "repeated_block_different",
+          "why": "A block reusing an earlier date but with different values is either misdated data or a corrupt copy; its true time is unknown.",
+          "detect": {
+            "method": "ts_block_compare",
+            "params": {
+              "identical_fraction": 0.99
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "applies_to_channel": "all",
+          "note_template": "{n}-row block stamped {day} appended after {last_ts} differs from the original ({identical_pct:.0f}% identical); true time unknown."
+        },
+        {
+          "id": "TS_E04",
+          "issue": "clock_suspect_unverified",
+          "why": "A time jump that GPS and the sun do not both confirm cannot be safely shifted.",
+          "detect": {
+            "method": "ts_backward_jump",
+            "params": {}
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "applies_to_channel": "all",
+          "note_template": "Clock jump of {jump_h:+.2f} h at {start}; GPS ({gps_h}) and sun ({solar_h}) disagree, so not corrected."
+        },
+        {
+          "id": "TS_E05",
+          "issue": "clock_reset_default_date",
+          "why": "Dates like 1970-01-01 or 2000-01-01 mean the clock lost power; the real time is unknown.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": "pack_start - 1 day",
+              "max": "pack_end + 1 day"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "applies_to_channel": "all",
+          "note_template": "{n} rows dated {example} far outside the deployment; clock reset."
+        },
+        {
+          "id": "TS_E06",
+          "issue": "data_gap",
+          "why": "Missing records cannot be recovered and must not be interpolated; the coordinator needs to know coverage is lost.",
+          "detect": {
+            "method": "ts_gap",
+            "params": {
+              "min_missing_rows": 3
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "applies_to_channel": "all",
+          "note_template": "No data for {hours:.1f} h ({n} rows missing){log_ref}; not interpolated.",
+          "seen_in_pack": "S08: ~214 rows missing 2025-03-16 13:50 to 03-18 01:40 (SIM top-up note)."
+        },
+        {
+          "id": "TS_E07",
+          "issue": "outside_install_window",
+          "why": "Rows before the install date or after a removal are bench tests or another location.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": "stations.csv installed",
+              "max": "pack_end"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "applies_to_channel": "all",
+          "note_template": "{n} rows before the recorded install date {installed}."
+        },
+        {
+          "id": "TS_E08",
+          "issue": "off_grid_or_cadence_change",
+          "why": "Rows at irregular times or a changed logging interval cannot be aligned with peers without resampling.",
+          "detect": {
+            "method": "ts_off_grid",
+            "params": {
+              "snap_tolerance_s": 60
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "applies_to_channel": "all",
+          "note_template": "{n} rows off the {interval}-minute grid by more than 60 s from {start}."
+        }
+      ],
+      "keep": []
+    },
+    "temp_c": {
+      "unit": "degC",
+      "inherits_universal": [
+        "U01",
+        "U02",
+        "U03",
+        "U04",
+        "U05",
+        "U06",
+        "U07",
+        "U08",
+        "U09",
+        "U10",
+        "U11",
+        "U12"
+      ],
+      "params": {
+        "U02": {
+          "column_sentinels": [
+            -40.0,
+            85.0,
+            127.9,
+            -127.0,
+            -273.15
+          ],
+          "min_jump": 10.0
+        },
+        "U03": {
+          "by_elevation": [
+            {
+              "max_elevation_m": 2000,
+              "min": -40.0,
+              "max": 38.0
+            },
+            {
+              "max_elevation_m": 99999,
+              "min": -45.0,
+              "max": 30.0
+            }
+          ],
+          "why": "Spring limits for the Front Range plains vs high mountains."
+        },
+        "U04": {
+          "eps": 0.0,
+          "min_rows": 18,
+          "exempt_values": [],
+          "exempt_context": null,
+          "peer_min_std": 0.5
+        },
+        "U05": {
+          "hampel": {
+            "window_rows": 13,
+            "n_sigma": 6,
+            "min_scale": 0.3
+          },
+          "rate_of_change": {
+            "max_step": 5.0
+          },
+          "return_rows": 6
+        },
+        "U06": {
+          "k_mad": 4,
+          "step_min_abs": 1.0,
+          "min_segment_days": 2
+        },
+        "U07": {
+          "min_days": 7,
+          "drift_min_abs": 1.0
+        },
+        "U08": {
+          "min_peer_value": null,
+          "unit_candidates": [
+            {
+              "name": "fahrenheit",
+              "detect": "residual pattern matches x = 1.8*T + 32",
+              "formula": "x_corrected = (x - 32) / 1.8"
+            },
+            {
+              "name": "kelvin",
+              "detect": "values near 250-320",
+              "formula": "x_corrected = x - 273.15"
+            }
+          ]
+        },
+        "U10": {
+          "adjustment": "lapse_rate"
+        }
+      },
+      "correct": [
+        {
+          "id": "TC_C01",
+          "issue": "unit_fahrenheit",
+          "why": "A logger set to Fahrenheit reads ~1.8x the Celsius value + 32; exactly reversible.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "regress x on peer_reference: slope within 1.8+/-0.1 and intercept within 32+/-3"
+            }
+          },
+          "correction": {
+            "type": "affine",
+            "formula": "x_corrected = (x - 32) / 1.8",
+            "estimate_from": "regression slope/intercept",
+            "validate": [
+              "matches_known_factor",
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Values fit Fahrenheit (slope {slope:.2f}, intercept {intercept:.1f}) from {start}; converted to Celsius."
+        },
+        {
+          "id": "TC_C02",
+          "issue": "unit_kelvin",
+          "why": "Kelvin values sit 273.15 above Celsius; exactly reversible.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": 220,
+              "max": 330
+            }
+          },
+          "correction": {
+            "type": "additive_offset",
+            "formula": "x_corrected = x - 273.15",
+            "estimate_from": "constant",
+            "validate": [
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Values in Kelvin from {start}; subtracted 273.15."
+        },
+        {
+          "id": "TC_C03",
+          "issue": "temperature_offset_step",
+          "why": "A swapped or recalibrated sensor can carry a constant bias; if stable over days it can be subtracted (instance of U06).",
+          "detect": {
+            "method": "step_detect",
+            "params": {
+              "k_mad": 4,
+              "step_min_abs": 1.0,
+              "min_segment_days": 2
+            }
+          },
+          "correction": {
+            "type": "additive_offset",
+            "formula": "x_corrected = x - offset",
+            "estimate_from": "median lapse-adjusted residual after minus before",
+            "validate": [
+              "offset_stable",
+              "residual_after_fix_small",
+              "offset similar for day and night halves (|diff| <= 0.5 C)"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Constant {offset:+.2f} C vs peers from {start}{log_ref}; subtracted."
+        }
+      ],
+      "exclude": [
+        {
+          "id": "TC_E01",
+          "issue": "sentinel_temperature",
+          "why": "-40 and 85 are the min/max codes of common digital sensors (e.g. DS18B20 power-on value 85); isolated hits are read errors.",
+          "detect": {
+            "method": "sentinel",
+            "params": "U02"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Isolated reading {value} C (sensor error code) amid ~{median:.1f} C; treat as missing.",
+          "seen_in_pack": "S03: -40.0 on 5 Mar and 2 Apr, 85.0 on 12 Mar and 8 Apr."
+        },
+        {
+          "id": "TC_E02",
+          "issue": "stuck_temperature",
+          "why": "Air temperature always has a diurnal cycle; hours at one exact value while peers vary means the sensor froze.",
+          "detect": {
+            "method": "flat_run",
+            "params": "U04"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Stuck at {value} C for {hours:.1f} h while peers varied by {peer_range:.1f} C; no log entry.",
+          "seen_in_pack": "S03: 6.5 C for 481 rows, 2025-03-18 06:00 to 03-21 14:00."
+        },
+        {
+          "id": "TC_E03",
+          "issue": "temperature_spike",
+          "why": "Single-reading jumps are electrical noise unless peers saw a front at the same time.",
+          "detect": {
+            "method": "spike",
+            "params": "U05"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate",
+            "chinook_signature"
+          ],
+          "confidence": "medium",
+          "note_template": "Jump to {value} C ({delta:+.1f} C in 10 min) not seen by peers."
+        },
+        {
+          "id": "TC_E04",
+          "issue": "diurnal_range_collapse",
+          "why": "A buried (snow) or enclosed sensor loses its day/night swing; readings no longer represent air temperature.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "daily (max-min) < 0.3 * peer median daily range for >= 1 day while peers' range >= 3 C"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Daily range {range:.1f} C vs peers {peer_range:.1f} C on {days} days; sensor likely buried or enclosed."
+        },
+        {
+          "id": "TC_E05",
+          "issue": "radiation_overheating",
+          "why": "In strong sun and calm wind a poorly ventilated shield heats up and over-reads; the error varies with sun and wind, so it is not a constant offset.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "residual >= +2 C only when ghi >= 600 and wind_kmh <= 5, near zero otherwise"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "Over-reads by {residual:+.1f} C in sunny calm hours only from {start}{log_ref}; shield heating.",
+          "seen_in_pack": "Hypothesis S04 (shield repainted 15 Mar): test daytime maxima before/after."
+        },
+        {
+          "id": "TC_E06",
+          "issue": "unstable_offset",
+          "why": "A residual that changes size or sign over days cannot be removed with one number.",
+          "detect": {
+            "method": "step_detect",
+            "params": "U06"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Offset vs peers varies {min:+.1f} to {max:+.1f} C after {start}; not correctable."
+        },
+        {
+          "id": "TC_E07",
+          "issue": "temperature_out_of_range",
+          "why": "Values beyond -50..50 C cannot occur at these sites.",
+          "detect": {
+            "method": "range",
+            "params": "U03"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} readings outside -50..50 C."
+        }
+      ],
+      "keep": [
+        {
+          "id": "TC_K01",
+          "issue": "site_colder_or_warmer",
+          "why": "A high or sheltered site sits consistently off the lapse-rate prediction; it looks like a bias but is the site's real climate.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "z_flag": 4.0,
+              "min_days": 7,
+              "adjustment": "lapse_rate"
+            }
+          },
+          "keep_requires": [
+            "site_climate_constant"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "Runs {residual:+.1f} C vs elevation-adjusted peers all period with no step; consistent with the site ({elevation_m:.0f} m), real.",
+          "seen_in_pack": "S01: colder than lapse-rate prediction by several degrees on many days (ridge hut, 2913 m)."
+        },
+        {
+          "id": "TC_K02",
+          "issue": "network_cold_or_warm_spell",
+          "why": "A sharp temperature change looks like a spike but is real when peers see it within the lag window.",
+          "detect": {
+            "method": "spike",
+            "params": "U05"
+          },
+          "keep_requires": [
+            "peers_corroborate"
+          ],
+          "action": "keep",
+          "confidence": "high",
+          "note_template": "{delta:+.1f} C change at {start} matched by {peers_agreeing}/{peers_total} peers; real weather."
+        },
+        {
+          "id": "TC_K03",
+          "issue": "night_inversion",
+          "why": "On calm clear nights cold air pools on the plains and in valleys, so a high station reads warmer than low ones; looks like a sensor bias but is real.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "high station minus lapse-predicted value >= +4 C at night"
+            }
+          },
+          "keep_requires": [
+            "night_calm_clear"
+          ],
+          "confidence": "medium",
+          "note_template": "Night of {day}: {residual:+.1f} C warmer than the lapse-rate prediction in calm clear air; temperature inversion, real.",
+          "action": "keep"
+        },
+        {
+          "id": "TC_K04",
+          "issue": "cold_air_damming",
+          "why": "Arctic air hugs the plains and spreads north to south while foothill/mountain sites stay mild; low stations look broken against the network but are real.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "low station residual <= -8 C vs network for >= 3 h"
+            }
+          },
+          "keep_requires": [
+            "cold_front_propagates"
+          ],
+          "confidence": "medium",
+          "note_template": "{delta:+.1f} C from {start}, arriving {lag_min:.0f} min after stations to the north; arctic front, real.",
+          "action": "keep"
+        }
+      ]
+    },
+    "rh_pct": {
+      "unit": "%",
+      "inherits_universal": [
+        "U01",
+        "U02",
+        "U03",
+        "U04",
+        "U05",
+        "U06",
+        "U09",
+        "U10",
+        "U11",
+        "U12"
+      ],
+      "params": {
+        "U02": {
+          "column_sentinels": [
+            0.0,
+            255.0
+          ],
+          "min_jump": 30.0
+        },
+        "U03": {
+          "min": 0.0,
+          "max": 103.0
+        },
+        "U04": {
+          "eps": 0.0,
+          "min_rows": 18,
+          "exempt_values": [],
+          "exempt_context": "value >= 97 handled by RH_E02",
+          "peer_min_std": 3.0
+        },
+        "U05": {
+          "hampel": {
+            "window_rows": 13,
+            "n_sigma": 6,
+            "min_scale": 2.0
+          },
+          "rate_of_change": {
+            "max_step": 30.0
+          },
+          "return_rows": 6
+        },
+        "U06": {
+          "k_mad": 4,
+          "step_min_abs": 5.0,
+          "min_segment_days": 2
+        },
+        "U10": {
+          "adjustment": "dew_point"
+        }
+      },
+      "correct": [
+        {
+          "id": "RH_C01",
+          "issue": "fraction_scale",
+          "why": "Some loggers report RH as 0-1 instead of 0-100; multiplying by 100 restores it exactly.",
+          "detect": {
+            "method": "fraction_scale",
+            "params": {
+              "max_value": 1.2,
+              "peer_min": 20
+            }
+          },
+          "correction": {
+            "type": "multiplicative",
+            "formula": "x_corrected = x * 100",
+            "estimate_from": "constant",
+            "validate": [
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "RH reported as a fraction (max {max:.2f}) from {start}; multiplied by 100."
+        },
+        {
+          "id": "RH_C02",
+          "issue": "small_overshoot_in_saturation",
+          "why": "Capacitive RH sensors read up to ~3% above 100 in real fog or rain; clipping to 100 is standard when the context confirms saturation.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": 100.01,
+              "max": 103.0,
+              "max_run": 6
+            }
+          },
+          "correction": {
+            "type": "clip",
+            "formula": "x_corrected = min(x, 100)",
+            "estimate_from": "n/a",
+            "validate": [
+              "saturated_context",
+              "run length <= 6 rows"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "{n} readings 100-{max:.0f}% during rain/fog; clipped to 100%."
+        },
+        {
+          "id": "RH_C03",
+          "issue": "humidity_offset_step",
+          "why": "A replaced RH sensor can carry a constant bias; compared via dew point so temperature and elevation differences cancel.",
+          "detect": {
+            "method": "step_detect",
+            "params": "U06"
+          },
+          "correction": {
+            "type": "additive_offset",
+            "formula": "x_corrected = clip(x - offset, 0, 100)",
+            "estimate_from": "median RH residual implied by the dew-point step",
+            "validate": [
+              "offset_stable",
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "RH offset {offset:+.1f}% vs peers (dew point) from {start}; subtracted."
+        }
+      ],
+      "exclude": [
+        {
+          "id": "RH_E01",
+          "issue": "rh_out_of_range",
+          "why": "RH cannot be negative or meaningfully above 100%; sustained >100% means a wet or failed sensor.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": 0.0,
+              "max": 100.0,
+              "sustained_rows": 7
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} readings {min:.0f}-{max:.0f}% (above 100) from {start} to {end}.",
+          "seen_in_pack": "S05: 101-105% on 451 rows, 2025-03-07 12:10 to 03-11 00:00."
+        },
+        {
+          "id": "RH_E02",
+          "issue": "pinned_at_ceiling",
+          "why": "A wet or condensed sensor sits near 100% for days even in dry sunny weather; flat-run checks miss it because values jitter.",
+          "detect": {
+            "method": "pinned_bound",
+            "params": {
+              "bound_hi": 99.5,
+              "window_rows": 144,
+              "min_fraction": 0.8,
+              "unless": "saturated_context"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "saturated_context"
+          ],
+          "confidence": "high",
+          "note_template": "RH >= 99.5% for {pct:.0f}% of {hours:.0f} h with clearness {k:.2f} and no rain{log_ref}; sensor saturated.",
+          "seen_in_pack": "S05: 100% all of 8-10 Mar while sunny (volunteer note confirms)."
+        },
+        {
+          "id": "RH_E03",
+          "issue": "stuck_humidity",
+          "why": "RH changes with temperature through the day; an exact constant while peers vary means a frozen sensor.",
+          "detect": {
+            "method": "flat_run",
+            "params": "U04"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "RH stuck at {value}% for {hours:.1f} h while peers varied."
+        },
+        {
+          "id": "RH_E04",
+          "issue": "lost_temperature_anticorrelation",
+          "why": "RH normally falls as temperature rises in the day; losing this relationship indicates a decoupled or failing sensor.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "daily Pearson corr(temp_c, rh_pct) > 0 for >= 2 days while peers' corr < -0.5"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "saturated_context"
+          ],
+          "confidence": "low",
+          "note_template": "RH no longer anti-correlates with temperature ({corr:+.2f} vs peers {peer_corr:+.2f}) on {days} days."
+        },
+        {
+          "id": "RH_E05",
+          "issue": "slow_recovery_after_saturation",
+          "why": "After fog/rain a wet sensor stays high for hours while peers dry out; the tail is not real humidity.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "after a saturated period, rh >= peer_median + 20 for >= 3 h while saturated_context is false"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "RH stayed {residual:+.0f}% above peers for {hours:.1f} h after saturation ended."
+        },
+        {
+          "id": "RH_E06",
+          "issue": "rh_spike",
+          "why": "Brief jumps unrelated to rain or peers are noise.",
+          "detect": {
+            "method": "spike",
+            "params": "U05"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate",
+            "saturated_context",
+            "chinook_signature"
+          ],
+          "confidence": "medium",
+          "note_template": "RH jump to {value}% not seen by peers and no rain."
+        }
+      ],
+      "keep": [
+        {
+          "id": "RH_K01",
+          "issue": "real_saturation_fog_or_rain",
+          "why": "RH pinned near 100% looks like a stuck sensor, but in rain, cloud or fog it is real.",
+          "detect": {
+            "method": "pinned_bound",
+            "params": {
+              "bound_hi": 99.5,
+              "window_rows": 18,
+              "min_fraction": 0.8
+            }
+          },
+          "keep_requires": [
+            "saturated_context"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "RH >= 99.5% for {hours:.1f} h with rain {rain:.1f} mm / clearness {k:.2f} and peers humid; real saturation."
+        },
+        {
+          "id": "RH_K02",
+          "issue": "very_dry_air",
+          "why": "Very low RH looks like a fault but is real in dry continental or downslope air when peers are also dry.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "max": 10.0,
+              "min_rows": 3
+            }
+          },
+          "keep_requires": [
+            "dry_air_network|chinook_signature"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "RH down to {value:.0f}% at {start} with {evidence}; real dry air.",
+          "keep_requires_mode": "any (the '|' means either condition is enough)"
+        }
+      ]
+    },
+    "pressure_hpa": {
+      "unit": "hPa",
+      "inherits_universal": [
+        "U01",
+        "U02",
+        "U03",
+        "U04",
+        "U05",
+        "U06",
+        "U07",
+        "U08",
+        "U09",
+        "U10",
+        "U11",
+        "U12"
+      ],
+      "params": {
+        "U02": {
+          "column_sentinels": [
+            0.0,
+            1100.0
+          ],
+          "min_jump": 20.0
+        },
+        "U03": {
+          "method": "expected_range",
+          "expected": "barometric_expected_hpa(elevation_m)",
+          "tol": 60.0
+        },
+        "U04": {
+          "eps": 0.0,
+          "min_rows": 36,
+          "exempt_values": [],
+          "exempt_context": null,
+          "peer_min_std": 0.3
+        },
+        "U05": {
+          "hampel": {
+            "window_rows": 13,
+            "n_sigma": 6,
+            "min_scale": 0.3
+          },
+          "rate_of_change": {
+            "max_step": 2.0
+          },
+          "return_rows": 6
+        },
+        "U06": {
+          "k_mad": 4,
+          "step_min_abs": 1.0,
+          "min_segment_days": 2
+        },
+        "U07": {
+          "min_days": 7,
+          "drift_min_abs": 1.0
+        },
+        "U10": {
+          "adjustment": "anomaly_vs_own_rolling_median"
+        }
+      },
+      "correct": [
+        {
+          "id": "PR_C01",
+          "issue": "pressure_unit_wrong",
+          "why": "kPa, Pa, inHg and mmHg differ from hPa by exact factors; a value that matches expected pressure only after conversion can be repaired.",
+          "detect": {
+            "method": "expected_range",
+            "params": {
+              "expected": "barometric_expected_hpa(elevation_m)",
+              "tol": 60.0,
+              "try_factors": {
+                "kPa": 10.0,
+                "Pa": 0.01,
+                "inHg": 33.8639,
+                "mmHg": 1.33322
+              }
+            }
+          },
+          "correction": {
+            "type": "multiplicative",
+            "formula": "x_corrected = x * factor",
+            "estimate_from": "the factor that brings median within tol of expected",
+            "validate": [
+              "exactly one factor fits",
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Pressure reported in {unit_found} from {start}; multiplied by {factor}."
+        },
+        {
+          "id": "PR_C02",
+          "issue": "pressure_offset_step",
+          "why": "A replaced barometer board without calibration reads a constant offset; pressure changes coherently across the network, so the step is easy to measure and subtract.",
+          "detect": {
+            "method": "step_detect",
+            "params": "U06"
+          },
+          "correction": {
+            "type": "additive_offset",
+            "formula": "x_corrected = x - offset for t >= change_time",
+            "estimate_from": "median of (station anomaly - peer anomaly) after minus before, >= 2 clean days each side",
+            "validate": [
+              "offset_stable",
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Pressure jumped {offset:+.1f} hPa vs peers at {start}{log_ref} and stayed; subtract {offset:.1f} hPa.",
+          "seen_in_pack": "S02: about +7 to +8 hPa after the 2025-03-21 ~11:00 board swap (log: not calibrated)."
+        },
+        {
+          "id": "PR_C03",
+          "issue": "sea_level_instead_of_station",
+          "why": "Some loggers output sea-level-reduced pressure; it is ~1013 hPa regardless of elevation and can be converted back with the station elevation.",
+          "detect": {
+            "method": "expected_range",
+            "params": {
+              "expected": "1013.25",
+              "tol": 40.0,
+              "only_if_elevation_m_gt": 300
+            }
+          },
+          "correction": {
+            "type": "physics",
+            "formula": "x_corrected = x * (1 - 2.25577e-5 * elevation_m) ** 5.25588",
+            "estimate_from": "elevation_m (GPS altitude preferred if it disagrees with the sheet)",
+            "validate": [
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Pressure ~{median:.0f} hPa looks sea-level-reduced at {elevation_m:.0f} m; converted to station pressure."
+        },
+        {
+          "id": "PR_C04",
+          "issue": "pressure_linear_drift",
+          "why": "Barometers drift slowly with age; a clean linear drift against peers is removable.",
+          "detect": {
+            "method": "drift_detect",
+            "params": "U07"
+          },
+          "correction": {
+            "type": "linear_detrend",
+            "formula": "x_corrected = x - slope * (t - t0)",
+            "estimate_from": "Theil-Sen of daily anomaly residual",
+            "validate": [
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "Pressure drifts {slope_per_day:+.2f} hPa/day vs peers; detrended."
+        }
+      ],
+      "exclude": [
+        {
+          "id": "PR_E01",
+          "issue": "pressure_implausible_for_elevation",
+          "why": "Station pressure is set by elevation; more than 60 hPa from the expected value is impossible weather.",
+          "detect": {
+            "method": "expected_range",
+            "params": "U03"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Pressure {value:.0f} hPa vs ~{expected:.0f} hPa expected at {elevation_m:.0f} m."
+        },
+        {
+          "id": "PR_E02",
+          "issue": "pressure_spike",
+          "why": "Pressure changes smoothly; a >2 hPa jump in 10 min not seen by peers is electrical noise.",
+          "detect": {
+            "method": "spike",
+            "params": "U05"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate",
+            "storm_coherent"
+          ],
+          "confidence": "high",
+          "note_template": "Pressure jump {delta:+.1f} hPa in 10 min not seen by peers."
+        },
+        {
+          "id": "PR_E03",
+          "issue": "stuck_pressure",
+          "why": "Pressure is never exactly constant for 6 h while the network varies.",
+          "detect": {
+            "method": "flat_run",
+            "params": "U04"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Pressure stuck at {value} hPa for {hours:.1f} h."
+        },
+        {
+          "id": "PR_E04",
+          "issue": "pressure_unstable_offset",
+          "why": "An offset that wanders cannot be removed with one number.",
+          "detect": {
+            "method": "step_detect",
+            "params": "U06"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Pressure offset vs peers varies {min:+.1f} to {max:+.1f} hPa after {start}."
+        }
+      ],
+      "keep": [
+        {
+          "id": "PR_K01",
+          "issue": "rapid_pressure_change_front",
+          "why": "A fast pressure fall or rise looks like a step or spike but is a passing front when peers show it and wind/rain respond.",
+          "detect": {
+            "method": "rate_of_change",
+            "params": {
+              "max_step": 1.0,
+              "window_rows": 18,
+              "min_total_change": 3.0
+            }
+          },
+          "keep_requires": [
+            "storm_coherent"
+          ],
+          "action": "keep",
+          "confidence": "high",
+          "note_template": "Pressure {delta:+.1f} hPa in {hours:.1f} h at {start}, seen across peers with wind/rain change; real front."
+        }
+      ]
+    },
+    "wind_kmh": {
+      "unit": "km/h",
+      "inherits_universal": [
+        "U01",
+        "U02",
+        "U03",
+        "U04",
+        "U05",
+        "U07",
+        "U08",
+        "U09",
+        "U10",
+        "U12"
+      ],
+      "params": {
+        "U02": {
+          "column_sentinels": [],
+          "min_jump": 50.0
+        },
+        "U03": {
+          "min": 0.0,
+          "max": 200.0
+        },
+        "U04": {
+          "eps": 0.0,
+          "min_rows": 12,
+          "exempt_values": [
+            0.0
+          ],
+          "exempt_context": null,
+          "peer_min_std": 2.0
+        },
+        "U05": {
+          "hampel": {
+            "window_rows": 13,
+            "n_sigma": 8,
+            "min_scale": 3.0
+          },
+          "rate_of_change": {
+            "max_step": 60.0
+          },
+          "return_rows": 3
+        },
+        "U07": {
+          "min_days": 7,
+          "drift_min_abs": null,
+          "metric": "log ratio"
+        },
+        "U08": {
+          "min_peer_value": 5.0,
+          "k_mad": 4,
+          "min_segment_days": 2
+        },
+        "U10": {
+          "adjustment": "ratio"
+        }
+      },
+      "correct": [
+        {
+          "id": "WS_C01",
+          "issue": "wind_unit_change",
+          "why": "A different anemometer may output m/s, knots or mph; the ratio to peers then drops by an exact known factor and can be multiplied back.",
+          "detect": {
+            "method": "ratio_step",
+            "params": "U08"
+          },
+          "correction": {
+            "type": "multiplicative",
+            "formula": "x_corrected = x * known_factor for t >= change_time",
+            "unit_candidates": {
+              "m/s": 3.6,
+              "knots": 1.852,
+              "mph": 1.609344
+            },
+            "estimate_from": "observed_factor = median ratio before / median ratio after",
+            "validate": [
+              "matches_known_factor",
+              "ratio_stable",
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Wind/peer ratio fell from {ratio_before:.2f} to {ratio_after:.2f} at {start}{log_ref}, factor {observed_factor:.2f} ~ {unit_found} ({known_factor}); multiplied.",
+          "seen_in_pack": "S07: ratio ~1.1-1.2 -> ~0.26-0.32 around the 26 Mar anemometer swap; close to 1/3.6."
+        }
+      ],
+      "exclude": [
+        {
+          "id": "WS_E01",
+          "issue": "wind_out_of_range",
+          "why": "Negative speeds or >200 km/h are impossible here.",
+          "detect": {
+            "method": "range",
+            "params": "U03"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} wind values outside 0-200 km/h."
+        },
+        {
+          "id": "WS_E02",
+          "issue": "frozen_at_zero",
+          "why": "An iced or seized anemometer reads zero while neighbours are windy; calm is real only if peers are calm too.",
+          "detect": {
+            "method": "flat_run",
+            "params": {
+              "eps": 0.0,
+              "min_rows": 18,
+              "only_values": [
+                0.0
+              ],
+              "require": "peer_median >= 10 km/h for >= 80% of run"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Wind 0 km/h for {hours:.1f} h while peers averaged {peer_mean:.0f} km/h; cups likely frozen."
+        },
+        {
+          "id": "WS_E03",
+          "issue": "stuck_nonzero_wind",
+          "why": "Wind speed fluctuates constantly; the same non-zero value for 2 h is a frozen output.",
+          "detect": {
+            "method": "flat_run",
+            "params": "U04"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Wind stuck at {value} km/h for {hours:.1f} h."
+        },
+        {
+          "id": "WS_E04",
+          "issue": "unexplained_ratio_step",
+          "why": "A ratio change that matches no unit factor or is unstable (damaged cups, new mounting height) cannot be trusted or scaled.",
+          "detect": {
+            "method": "ratio_step",
+            "params": "U08"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Wind/peer ratio changed x{observed_factor:.2f} at {start}, matching no unit; not correctable."
+        },
+        {
+          "id": "WS_E05",
+          "issue": "gradual_decline",
+          "why": "Worn bearings make the anemometer under-read more and more; the decay is rarely linear enough to fix.",
+          "detect": {
+            "method": "drift_detect",
+            "params": "U07"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "Wind/peer ratio declined {pct:.0f}% over {days:.0f} days; bearing wear suspected."
+        },
+        {
+          "id": "WS_E06",
+          "issue": "wind_spike",
+          "why": "An isolated huge gust no neighbour saw is usually noise; wind is local though, so this is lenient.",
+          "detect": {
+            "method": "spike",
+            "params": "U05"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate",
+            "storm_coherent",
+            "chinook_signature"
+          ],
+          "confidence": "low",
+          "note_template": "Wind spike {value:.0f} km/h ({z:.1f} sigma) unseen by peers."
+        }
+      ],
+      "keep": [
+        {
+          "id": "WS_K01",
+          "issue": "exposure_windier_or_calmer",
+          "why": "A ridge or sheltered site is constantly windier or calmer than peers; a constant ratio with no step is siting, not a fault.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "adjustment": "ratio",
+              "min_days": 7,
+              "ratio_outside": [
+                0.67,
+                1.5
+              ]
+            }
+          },
+          "keep_requires": [
+            "site_climate_constant"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "Wind {ratio:.2f}x peers all period with no step; exposed/sheltered site, real.",
+          "seen_in_pack": "S01: ~1.5-1.7x peers whole period."
+        },
+        {
+          "id": "WS_K02",
+          "issue": "storm_gusts",
+          "why": "Very high wind looks like a spike but is real during a network storm.",
+          "detect": {
+            "method": "spike",
+            "params": "U05"
+          },
+          "keep_requires": [
+            "peers_corroborate"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "Wind {value:.0f} km/h at {start} during a storm seen by {peers_agreeing}/{peers_total} peers; real."
+        },
+        {
+          "id": "WS_K03",
+          "issue": "long_calm",
+          "why": "Hours of zero wind look like a frozen anemometer but are real when peers are calm too.",
+          "detect": {
+            "method": "flat_run",
+            "params": {
+              "eps": 0.0,
+              "min_rows": 18,
+              "only_values": [
+                0.0
+              ]
+            }
+          },
+          "keep_requires": [
+            "peers_calm"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "Wind 0 km/h for {hours:.1f} h with peers also calm; real calm."
+        }
+      ]
+    },
+    "wind_dir_deg": {
+      "unit": "deg",
+      "inherits_universal": [
+        "U01",
+        "U02",
+        "U03",
+        "U04",
+        "U09",
+        "U12"
+      ],
+      "params": {
+        "U02": {
+          "column_sentinels": [],
+          "min_jump": 1000
+        },
+        "U03": {
+          "min": 0.0,
+          "max": 360.0
+        },
+        "U04": {
+          "eps": 0.0,
+          "min_rows": 12,
+          "exempt_values": [],
+          "exempt_context": "wind_kmh < 5",
+          "peer_min_std": 10.0
+        },
+        "all": {
+          "statistics": "circular only; never average degrees arithmetically",
+          "ignore_when": "wind_kmh < 5 (direction undefined in calm)"
+        }
+      },
+      "correct": [
+        {
+          "id": "WD_C01",
+          "issue": "north_as_360",
+          "why": "0 and 360 both mean north; mixing them breaks arithmetic means but is not an error.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": 360.0,
+              "max": 360.0
+            }
+          },
+          "correction": {
+            "type": "normalise",
+            "formula": "x_corrected = x mod 360",
+            "estimate_from": "n/a",
+            "validate": []
+          },
+          "fallback_action": "keep",
+          "keep_if": [],
+          "confidence": "high",
+          "emit_flag": false,
+          "note_template": "",
+          "seen_in_pack": "All stations (S07 has 20 values of 360)."
+        },
+        {
+          "id": "WD_C02",
+          "issue": "vane_rotation_offset",
+          "why": "A re-mounted vane not aligned to north gives directions rotated by a constant angle; subtracting it fixes them.",
+          "detect": {
+            "method": "circular_residual",
+            "params": {
+              "min_speed": 5.0,
+              "step_min_abs": 20.0
+            }
+          },
+          "correction": {
+            "type": "circular_offset",
+            "formula": "x_corrected = (x - offset) mod 360",
+            "estimate_from": "circular median of daily residuals after the change",
+            "validate": [
+              "offset_stable",
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Direction rotated {offset:+.0f} deg vs peers from {start}{log_ref}; rotated back.",
+          "seen_in_pack": "Hypothesis S07 (anemometer/vane swap 26 Mar)."
+        },
+        {
+          "id": "WD_C03",
+          "issue": "vane_reversed_180",
+          "why": "A vane mounted backwards reports the opposite direction; a 180 deg rotation fixes it.",
+          "detect": {
+            "method": "circular_residual",
+            "params": {
+              "min_speed": 5.0,
+              "target": 180.0,
+              "tol": 25.0
+            }
+          },
+          "correction": {
+            "type": "circular_offset",
+            "formula": "x_corrected = (x + 180) mod 360",
+            "estimate_from": "constant",
+            "validate": [
+              "offset_stable"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Direction ~180 deg off peers from {start}; vane reversed, rotated 180."
+        }
+      ],
+      "exclude": [
+        {
+          "id": "WD_E01",
+          "issue": "direction_out_of_range",
+          "why": "Directions below 0 or above 360 are invalid codes.",
+          "detect": {
+            "method": "range",
+            "params": "U03"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} directions outside 0-360."
+        },
+        {
+          "id": "WD_E02",
+          "issue": "frozen_vane",
+          "why": "A seized vane reports one direction while the wind blows; only checked when speed >= 5 km/h because calm directions legitimately stay put.",
+          "detect": {
+            "method": "flat_run",
+            "params": "U04"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Direction fixed at {value} deg for {hours:.1f} h while wind averaged {speed:.0f} km/h."
+        },
+        {
+          "id": "WD_E03",
+          "issue": "unstable_direction_offset",
+          "why": "A direction error that wanders cannot be rotated back.",
+          "detect": {
+            "method": "circular_residual",
+            "params": {
+              "min_speed": 5.0,
+              "step_min_abs": 20.0
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "Direction offset vs peers varies {min:+.0f} to {max:+.0f} deg after {start}."
+        }
+      ],
+      "keep": [
+        {
+          "id": "WD_K01",
+          "issue": "terrain_channelled_direction",
+          "why": "A valley site can show a constant direction offset from peers because terrain steers the wind; no step means siting, not a misaligned vane.",
+          "detect": {
+            "method": "circular_residual",
+            "params": {
+              "min_speed": 5.0,
+              "min_abs_offset": 30.0,
+              "min_days": 7
+            }
+          },
+          "keep_requires": [
+            "site_climate_constant"
+          ],
+          "action": "keep",
+          "confidence": "low",
+          "note_template": "Direction {offset:+.0f} deg from peers all period with no step; terrain channelling, real."
+        },
+        {
+          "id": "WD_K02",
+          "issue": "direction_constant_in_calm",
+          "why": "A direction that does not change looks frozen, but in calm wind the vane legitimately rests.",
+          "detect": {
+            "method": "flat_run",
+            "params": {
+              "eps": 0.0,
+              "min_rows": 12
+            }
+          },
+          "keep_requires": [
+            "calm_wind"
+          ],
+          "action": "keep",
+          "confidence": "high",
+          "note_template": "Direction fixed at {value} deg for {hours:.1f} h while wind < 5 km/h; vane at rest, real."
+        }
+      ]
+    },
+    "rain_mm": {
+      "unit": "mm per interval",
+      "inherits_universal": [
+        "U01",
+        "U02",
+        "U03",
+        "U04",
+        "U05",
+        "U08",
+        "U12"
+      ],
+      "params": {
+        "U02": {
+          "column_sentinels": [],
+          "min_jump": 20.0
+        },
+        "U03": {
+          "min": 0.0,
+          "max": 30.0
+        },
+        "U04": {
+          "eps": 0.0,
+          "min_rows": 36,
+          "exempt_values": [
+            0.0
+          ],
+          "exempt_context": null,
+          "peer_min_std": 0.0,
+          "require": ">= 70% of peers dry during the run"
+        },
+        "U05": {
+          "hampel": null,
+          "rate_of_change": null,
+          "return_rows": null,
+          "note": "rain is replaced by RN_E02 intensity check"
+        },
+        "U08": {
+          "min_peer_value": null,
+          "unit_candidates": {
+            "inch": 25.4
+          }
+        },
+        "peer_comparison": "event totals and wet-interval counts only; rain is the lowest-confidence channel"
+      },
+      "correct": [
+        {
+          "id": "RN_C01",
+          "issue": "cumulative_counter",
+          "why": "Some loggers report the running tip count instead of per-interval rain; differencing recovers interval rain exactly.",
+          "detect": {
+            "method": "monotonic_counter",
+            "params": {
+              "min_monotonic_fraction": 0.98
+            }
+          },
+          "correction": {
+            "type": "difference",
+            "formula": "x_corrected = max(x[t] - x[t-1], 0); at a reset (diff < 0) use x[t]",
+            "estimate_from": "n/a",
+            "validate": [
+              "result is quantised to the tip size",
+              "event totals within 50% of peers"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Rain reported as a running total from {start}; converted to per-interval amounts."
+        },
+        {
+          "id": "RN_C02",
+          "issue": "rain_in_inches",
+          "why": "A gauge set to inches reports values multiples of 0.01 that are ~25x too small; multiplying by 25.4 restores mm.",
+          "detect": {
+            "method": "quantisation",
+            "params": {
+              "tip_candidates_mm": [
+                0.2,
+                0.254,
+                0.1,
+                0.5,
+                0.01
+              ]
+            }
+          },
+          "correction": {
+            "type": "multiplicative",
+            "formula": "x_corrected = x * 25.4",
+            "estimate_from": "quantum 0.01 AND event totals ~1/25 of peers",
+            "validate": [
+              "matches_known_factor"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Rain quantised at 0.01 and ~1/25 of peers from {start}; inches converted to mm."
+        }
+      ],
+      "exclude": [
+        {
+          "id": "RN_E01",
+          "issue": "negative_rain",
+          "why": "Rain cannot be negative.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": 0.0,
+              "max": null
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} negative rain values."
+        },
+        {
+          "id": "RN_E02",
+          "issue": "implausible_intensity",
+          "why": "Ten-minute totals far above any peer's maximum, in dry sunny air, are tipping-bucket bounces, manual tips during cleaning, or wiring noise.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "max": "max(30, 5 * max over peers in +/- 1 h)",
+              "and_context": "rh_pct < 70 OR clearness >= 0.6"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate"
+          ],
+          "confidence": "high",
+          "note_template": "{total:.1f} mm in {n} rows at {start} with RH {rh:.0f}% and sun {ghi:.0f} W/m2; peers max {peer_max:.1f} mm{log_ref}.",
+          "seen_in_pack": "S04: 11.0, 11.2, 11.2 mm on 2025-04-02 16:10-16:30, RH ~30%, GHI ~650 (same day as gauge cleaning)."
+        },
+        {
+          "id": "RN_E03",
+          "issue": "rain_in_dry_sunny_conditions",
+          "why": "Rain while RH is low, sun is strong and every peer is dry is almost always a false tip.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "rain > 0 AND rh_pct < 60 AND clearness >= 0.7 AND all peers dry within 1 h"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate"
+          ],
+          "confidence": "medium",
+          "note_template": "Rain {total:.1f} mm with RH {rh:.0f}%, clear sun and all peers dry."
+        },
+        {
+          "id": "RN_E04",
+          "issue": "undercatch_blocked_funnel",
+          "why": "A clogged funnel under-records rain unpredictably; the missing amount cannot be estimated, so totals before cleaning are unreliable.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "over a window >= 7 days ending at a change point or log date: wet-interval count and total both < 0.5 * peer median, then normal after"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "{wet} wet intervals and {total:.0f} mm vs peers {peer_wet}/{peer_total:.0f} mm before {end}{log_ref}; likely blocked funnel.",
+          "seen_in_pack": "Hypothesis S04: before 2 Apr cleaning, 101 wet intervals (peers 179-357), ~26 mm (peers 48-80)."
+        },
+        {
+          "id": "RN_E05",
+          "issue": "stuck_tipping",
+          "why": "A stuck reed switch reports rain in every interval for hours while peers are dry.",
+          "detect": {
+            "method": "flat_run",
+            "params": "U04"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate"
+          ],
+          "confidence": "medium",
+          "note_template": "Rain {value} mm every interval for {hours:.1f} h while peers dry."
+        },
+        {
+          "id": "RN_E06",
+          "issue": "dropped_tips",
+          "why": "Zero rain while every peer records rain and humidity is high suggests a blocked or disconnected gauge.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "station total 0 over an event where >= 80% of peers record >= 2 mm and rh_pct >= 90"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "0 mm while {n_wet}/{n_peers} peers recorded {peer_total:.1f} mm and RH {rh:.0f}%."
+        },
+        {
+          "id": "RN_E07",
+          "issue": "not_quantised",
+          "why": "A tipping bucket only reports multiples of its tip size; other values mean scaling or corruption with no known fix.",
+          "detect": {
+            "method": "quantisation",
+            "params": {
+              "tip_candidates_mm": [
+                0.2,
+                0.254,
+                0.1,
+                0.5
+              ]
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "{n} rain values not multiples of {tip} mm (e.g. {example})."
+        },
+        {
+          "id": "RN_E08",
+          "issue": "frozen_precipitation_unheated",
+          "why": "Rain during thaw with no earlier snowy/humid period has no plausible source; likely a false tip. (With prior snow context RN_K03 applies instead.)",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "rain > 0 when temp_c > 0 within 12 h after a period with temp_c < 0 and peers' rain at the same time is 0"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate"
+          ],
+          "confidence": "low",
+          "note_template": "Rain {total:.1f} mm recorded during thaw after freezing; likely delayed snowmelt."
+        },
+        {
+          "id": "RN_E09",
+          "issue": "snow_undercatch",
+          "why": "Unheated tipping buckets catch little falling snow; precipitation totals during freezing storms are too low and cannot be reconstructed.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "station total < 0.3 * nearby-peer median during freezing_precip"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "context_requires": [
+            "freezing_precip"
+          ],
+          "note_template": "{total:.1f} mm vs nearby peers {peer_total:.1f} mm during sub-zero precipitation; snow undercatch, totals unreliable."
+        }
+      ],
+      "keep": [
+        {
+          "id": "RN_K01",
+          "issue": "heavy_rain_event",
+          "why": "High rain intensity looks implausible but is real when peers are wet, RH is high and sun is low.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "min": "3 * station median wet-interval amount"
+            }
+          },
+          "keep_requires": [
+            "peers_corroborate",
+            "saturated_context"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "{total:.1f} mm in {hours:.1f} h at {start} with RH {rh:.0f}% and {peers_agreeing}/{peers_total} peers wet; real heavy rain."
+        },
+        {
+          "id": "RN_K02",
+          "issue": "local_shower",
+          "why": "Rain at one station while peers are dry looks false, but short showers are local when the air is humid and cloudy.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "rain > 0 at station AND all peers dry within 1 h"
+            }
+          },
+          "keep_requires": [
+            "humid_cloudy_context",
+            "short_duration"
+          ],
+          "action": "keep",
+          "confidence": "low",
+          "note_template": "{total:.1f} mm in {hours:.1f} h with RH {rh:.0f}% and clouds while peers dry; likely a local shower."
+        },
+        {
+          "id": "RN_K03",
+          "issue": "snowmelt_catch",
+          "why": "An unheated gauge collects snow and records it as rain when it melts; the total is real precipitation but the timing is delayed.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "rain > 0 while temp_c rises through 0 C and peers are dry"
+            }
+          },
+          "keep_requires": [
+            "prior_snow_context"
+          ],
+          "confidence": "low",
+          "note_template": "{total:.1f} mm recorded during thaw at {start} after likely snowfall; real precipitation, timing delayed (do not use for hourly intensity).",
+          "action": "keep"
+        }
+      ]
+    },
+    "ghi_wm2": {
+      "unit": "W/m2",
+      "inherits_universal": [
+        "U01",
+        "U02",
+        "U03",
+        "U04",
+        "U07",
+        "U09",
+        "U10",
+        "U12"
+      ],
+      "params": {
+        "U02": {
+          "column_sentinels": [],
+          "min_jump": 500.0
+        },
+        "U03": {
+          "min": -10.0,
+          "max": 1400.0
+        },
+        "U04": {
+          "eps": 0.0,
+          "min_rows": 6,
+          "exempt_values": [
+            0.0
+          ],
+          "exempt_context": "solar elevation < day_elev_deg",
+          "peer_min_std": 20.0
+        },
+        "U07": {
+          "min_days": 7,
+          "drift_min_abs": null,
+          "metric": "clearness ratio vs peers"
+        },
+        "U10": {
+          "adjustment": "clearness_index"
+        }
+      },
+      "correct": [
+        {
+          "id": "GH_C01",
+          "issue": "night_offset",
+          "why": "A pyranometer with a constant dark offset reads a few W/m2 at night; subtracting the median night value fixes it.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "median ghi at solar elevation < -5 deg between 3 and 30 W/m2, with night std < 3"
+            }
+          },
+          "correction": {
+            "type": "additive_offset",
+            "formula": "x_corrected = max(x - night_median, 0)",
+            "estimate_from": "median of night rows per day",
+            "validate": [
+              "offset_stable"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "Constant night reading {offset:.0f} W/m2 from {start}; subtracted."
+        },
+        {
+          "id": "GH_C02",
+          "issue": "calibration_scale",
+          "why": "A wrong sensitivity constant scales all readings; on clear days the ratio to the clear-sky model is stable and divisible out.",
+          "detect": {
+            "method": "ratio_step",
+            "params": {
+              "reference": "clear_sky_ghi on clear days (peer clearness >= 0.7)",
+              "min_peer_value": 300
+            }
+          },
+          "correction": {
+            "type": "multiplicative",
+            "formula": "x_corrected = x / scale",
+            "estimate_from": "median clear-day ratio station/peers",
+            "validate": [
+              "ratio_stable",
+              "residual_after_fix_small"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "low",
+          "note_template": "Clear-day sun x{scale:.2f} vs peers from {start}; rescaled."
+        },
+        {
+          "id": "GH_C03",
+          "issue": "timing_error_from_clock",
+          "why": "Sun appears at night and vanishes at noon when the clock is wrong; fixed by the timestamp correction, not here.",
+          "detect": {
+            "method": "solar_phase",
+            "params": {
+              "max_lag_h": 14,
+              "min_corr": 0.7,
+              "min_days": 2
+            }
+          },
+          "correction": {
+            "type": "delegate",
+            "formula": "handled by TS_C04/TS_C05/TS_C06",
+            "estimate_from": "n/a",
+            "validate": [
+              "gps_and_solar_agree"
+            ]
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "emit_flag": false,
+          "note_template": "",
+          "seen_in_pack": "S06: 663 rows > 20 W/m2 at night and 402 zero rows in daylight, all from the clock shift."
+        }
+      ],
+      "exclude": [
+        {
+          "id": "GH_E01",
+          "issue": "ghi_negative",
+          "why": "Large negative irradiance is impossible (small negatives at night are thermal offset).",
+          "detect": {
+            "method": "range",
+            "params": "U03"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} irradiance values below -10 W/m2."
+        },
+        {
+          "id": "GH_E02",
+          "issue": "above_clear_sky_ceiling",
+          "why": "Irradiance cannot exceed the clear-sky maximum by much (cloud-edge enhancement is short and < ~1.3x).",
+          "detect": {
+            "method": "clear_sky_ceiling",
+            "params": {
+              "min_elev": 10,
+              "mult": 1.3,
+              "add_wm2": 50,
+              "min_rows": 3
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "medium",
+          "note_template": "{n} readings above 1.3x the clear-sky limit (max {value:.0f} vs {limit:.0f} W/m2)."
+        },
+        {
+          "id": "GH_E03",
+          "issue": "zero_in_daylight",
+          "why": "Even under thick cloud diffuse light gives > 0 when the sun is well up; zeros then mean a covered or disconnected sensor.",
+          "detect": {
+            "method": "flat_run",
+            "params": {
+              "only_values": [
+                0.0
+              ],
+              "min_rows": 6,
+              "context": "solar elevation >= 15 deg"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Zero sun for {hours:.1f} h with the sun {elev:.0f} deg up; sensor covered or disconnected."
+        },
+        {
+          "id": "GH_E04",
+          "issue": "light_at_night",
+          "why": "After any time correction, irradiance > 20 W/m2 with the sun below the horizon is impossible.",
+          "detect": {
+            "method": "range",
+            "params": {
+              "max": 20.0,
+              "context": "solar elevation < night_elev_deg",
+              "min_rows": 3
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "{n} readings above 20 W/m2 with the sun below the horizon."
+        },
+        {
+          "id": "GH_E05",
+          "issue": "soiling_or_snow_cover",
+          "why": "Snow, dust or dew on the dome cuts readings irregularly; the loss is not a fixed factor.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "daily clearness ratio station/peers < 0.7 for >= 1 day, recovering abruptly (cleaning) or with temperature rise (melt)"
+            }
+          },
+          "fallback_action": "exclude",
+          "keep_if": [
+            "peers_corroborate"
+          ],
+          "confidence": "low",
+          "note_template": "Sun {pct:.0f}% below peers from {start} to {end}{log_ref}; dome likely covered.",
+          "seen_in_pack": "Hypothesis S01 (snow cleared 2 Mar).",
+          "context_boost": "Confidence medium (instead of low) if prior_snow_context holds before the drop."
+        },
+        {
+          "id": "GH_E06",
+          "issue": "stuck_irradiance",
+          "why": "Daytime irradiance changes every minute; an exact constant non-zero value for an hour is frozen output.",
+          "detect": {
+            "method": "flat_run",
+            "params": "U04"
+          },
+          "fallback_action": "exclude",
+          "keep_if": [],
+          "confidence": "high",
+          "note_template": "Irradiance stuck at {value} W/m2 for {hours:.1f} h in daylight."
+        }
+      ],
+      "keep": [
+        {
+          "id": "GH_K01",
+          "issue": "cloud_edge_enhancement",
+          "why": "Brief readings above clear-sky look impossible, but sunlight reflected off cloud edges can exceed it by up to ~30% for minutes.",
+          "detect": {
+            "method": "clear_sky_ceiling",
+            "params": {
+              "min_elev": 10,
+              "mult": 1.0,
+              "add_wm2": 20,
+              "max_mult": 1.3,
+              "max_mult_if_temp_le_0": 1.4,
+              "why": "Snow cover raises reflected light, allowing larger brief cloud-edge overshoots."
+            }
+          },
+          "keep_requires": [
+            "short_duration"
+          ],
+          "action": "keep",
+          "confidence": "medium",
+          "note_template": "{n} readings up to {ratio:.2f}x clear-sky at {start}, short and broken cloud; cloud-edge enhancement, real."
+        },
+        {
+          "id": "GH_K02",
+          "issue": "obstacle_shading",
+          "why": "A dip at the same sun angle every day looks like a fault, but a tree or building shading the sensor gives real readings of a shaded site.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "daily GHI dip vs clear-sky at a fixed solar azimuth"
+            }
+          },
+          "keep_requires": [
+            "repeating_azimuth_shading"
+          ],
+          "action": "keep",
+          "confidence": "low",
+          "note_template": "Daily dip at azimuth {azimuth:.0f} deg on {days} days; siting shade, data real."
+        },
+        {
+          "id": "GH_K03",
+          "issue": "dull_day_network",
+          "why": "A whole day of very low sunlight looks like a covered sensor, but it is real when peers are just as dull.",
+          "detect": {
+            "method": "peer_residual",
+            "params": {
+              "test": "daily clearness <= 0.3"
+            }
+          },
+          "keep_requires": [
+            "network_dull"
+          ],
+          "action": "keep",
+          "confidence": "high",
+          "note_template": "Daily clearness {k:.2f} on {day} with peers equally dull; overcast, real."
+        }
+      ]
+    }
+  },
+  "cross_channel": {
+    "correct": [],
+    "exclude": [
+      {
+        "id": "XC_E01",
+        "issue": "dew_point_above_temperature",
+        "why": "Dew point cannot exceed air temperature; one of the two sensors is wrong (RH is the more fragile one, so it is excluded).",
+        "detect": {
+          "method": "dew_point_check",
+          "params": {
+            "tol": 0.5
+          }
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "medium",
+        "note_template": "Dew point {td:.1f} C above air temperature {t:.1f} C on {n} rows.",
+        "applies_to_channel": "rh_pct"
+      },
+      {
+        "id": "XC_E02",
+        "issue": "humid_ceiling_in_clear_sun",
+        "why": "RH near 100% during a clear, warm, dry afternoon is physically inconsistent; supports RH_E02.",
+        "detect": {
+          "method": "pinned_bound",
+          "params": {
+            "bound_hi": 99.5,
+            "window_rows": 18,
+            "min_fraction": 0.8,
+            "unless": "saturated_context",
+            "and_context": "clearness >= 0.6"
+          }
+        },
+        "fallback_action": "exclude",
+        "keep_if": [
+          "saturated_context"
+        ],
+        "confidence": "medium",
+        "note_template": "RH >= 99.5% under clear sun (clearness {k:.2f}) for {hours:.1f} h.",
+        "applies_to_channel": "rh_pct"
+      },
+      {
+        "id": "XC_E03",
+        "issue": "logger_wide_failure",
+        "why": "When most channels fail together the cause is the logger or power, not the sensors; one 'all' row is clearer than seven.",
+        "detect": {
+          "method": "root_cause_collapse",
+          "params": {
+            "min_channels": 3
+          }
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "medium",
+        "note_template": "{n_channels} channels failed together from {start} to {end}; logger or power fault.",
+        "applies_to_channel": "all"
+      }
+    ],
+    "keep": [
+      {
+        "id": "XC_K01",
+        "issue": "coherent_storm",
+        "why": "A pressure drop with rising wind and rain looks like several sensors failing at once, but is a real storm when peers show it too.",
+        "detect": {
+          "method": "peer_residual",
+          "params": {
+            "test": "pressure falls >= 2 hPa in 3 h with wind and rain rising at the station"
+          }
+        },
+        "keep_requires": [
+          "storm_coherent"
+        ],
+        "action": "keep",
+        "confidence": "high",
+        "note_template": "Pressure {dp:+.1f} hPa, wind to {wind:.0f} km/h and {rain:.1f} mm together at {start}, matched by peers; real storm.",
+        "applies_to_channel": "all"
+      },
+      {
+        "id": "XC_K02",
+        "issue": "downslope_windstorm",
+        "applies_to_channel": "all",
+        "why": "Chinook/downslope storms hit foothill and mountain sites with strong gusts, sudden warming and drying while the plains stay calm; several channels look odd at once but agree physically.",
+        "detect": {
+          "method": "peer_residual",
+          "params": {
+            "test": "chinook_signature at this station"
+          }
+        },
+        "keep_requires": [
+          "chinook_signature"
+        ],
+        "confidence": "medium",
+        "note_template": "Wind to {wind:.0f} km/h with {dtemp:+.1f} C and {drh:+.0f}% RH within 3 h at {start}; downslope windstorm, real.",
+        "action": "keep"
+      }
+    ]
+  },
+  "metadata": {
+    "gps_sentence_filters": {
+      "_why": "Bad sentences are dropped before GPS is used as evidence; they do not produce rows in flags.csv.",
+      "drop_if": [
+        {
+          "id": "GP_D01",
+          "issue": "bad_checksum",
+          "method": "nmea_checksum",
+          "why": "Corrupted in transmission; any field may be wrong.",
+          "seen_in_pack": "1-30 per station (S02: 30)."
+        },
+        {
+          "id": "GP_D02",
+          "issue": "no_fix",
+          "test": "RMC status 'V' or GGA quality 0 or empty lat/lon",
+          "why": "Receiver had no position or time solution; normal, not a fault.",
+          "seen_in_pack": "13-25 per station."
+        },
+        {
+          "id": "GP_D03",
+          "issue": "poor_fix",
+          "test": "satellites < 4 or HDOP > 5",
+          "why": "Position and time unreliable."
+        },
+        {
+          "id": "GP_D04",
+          "issue": "impossible_fields",
+          "test": "lat outside +/-90, lon outside +/-180, invalid date/time",
+          "why": "Parse error or corruption."
+        }
+      ]
+    },
+    "correct": [
+      {
+        "id": "MD_C01",
+        "issue": "install_position_wrong",
+        "why": "Solar timing and sun-elevation checks depend on position; if the GPS median position is far from the install sheet, the checker must decide which to use.",
+        "detect": {
+          "method": "gps_position",
+          "params": {
+            "max_distance_m": 1000
+          }
+        },
+        "correction": {
+          "type": "metadata_override",
+          "formula": "use median GPS lat/lon for all solar computations",
+          "estimate_from": "median of valid fixes",
+          "validate": [
+            "GPS jitter (p95) <= 50 m",
+            "GPS altitude within 50 m of sheet elevation_m (supports GPS position if the sheet's lat/lon would imply a different terrain height; without an offline elevation model the code can only check this altitude agreement)",
+            "clear-sky fit (day length and peak) is better with GPS position than with sheet position"
+          ]
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "low",
+        "note_template": "GPS puts station {dist_km:.1f} km from the install sheet (jitter {jitter_m:.0f} m, GPS altitude {gps_alt:.0f} m vs sheet {sheet_elev:.0f} m); {chosen} position used for sun calculations.",
+        "seen_in_pack": "S05: GPS lat 39.754 vs sheet 39.57 (20.4 km). Map check (not code): sheet point is Centennial (~1750-1800 m), GPS point east Denver (~1600-1650 m); sheet elevation 1644 m and GPS altitude fit the GPS point, as does the name 'Eastside'. Doubt: GPS lat equals S04's sheet lat to 3 decimals.",
+        "applies_to_channel": "metadata",
+        "fallback_note_template": "GPS and install-sheet positions disagree by {dist_km:.1f} km and neither fits the sun better; position untrusted, sun-angle checks skipped for this station."
+      },
+      {
+        "id": "MD_C02",
+        "issue": "elevation_mismatch",
+        "why": "Expected pressure and lapse-rate adjustment depend on elevation; a wrong sheet value creates fake pressure/temperature flags.",
+        "detect": {
+          "method": "gps_position",
+          "params": {
+            "max_altitude_diff_m": 50,
+            "third_source": "pressure-implied elevation from barometric formula"
+          }
+        },
+        "correction": {
+          "type": "metadata_override",
+          "formula": "use the elevation agreed by 2 of 3 sources (sheet, GPS altitude, pressure-implied)",
+          "estimate_from": "medians",
+          "validate": [
+            "two sources within 50 m"
+          ]
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "medium",
+        "note_template": "Elevation sheet {sheet:.0f} m, GPS {gps:.0f} m, pressure {pres:.0f} m; using {chosen:.0f} m.",
+        "applies_to_channel": "metadata",
+        "fallback_note_template": "Elevation sources disagree (sheet {sheet:.0f} m, GPS {gps:.0f} m, pressure {pres:.0f} m); elevation untrusted, station compared on its own baseline."
+      },
+      {
+        "id": "MD_C03",
+        "issue": "interval_mismatch",
+        "why": "If the sheet's logging interval disagrees with the data, gap and cadence checks would misfire.",
+        "detect": {
+          "method": "ts_gap",
+          "params": {
+            "compare": "stations.csv logger_interval_min vs modal diff"
+          }
+        },
+        "correction": {
+          "type": "metadata_override",
+          "formula": "use the observed modal interval",
+          "estimate_from": "mode of timestamp diffs",
+          "validate": [
+            "mode covers >= 90% of diffs"
+          ]
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "high",
+        "emit_flag": false,
+        "note_template": "Sheet says {sheet} min, data logs every {observed} min; using observed.",
+        "applies_to_channel": "metadata",
+        "fallback_note_template": "Logging interval unclear (sheet {sheet} min, data {observed} min); cadence checks skipped."
+      }
+    ],
+    "exclude": [
+      {
+        "id": "MD_E01",
+        "issue": "station_moved_mid_period",
+        "why": "A position step in GPS means the data before and after describe different sites; the shorter segment is excluded from the climate summary.",
+        "detect": {
+          "method": "step_detect",
+          "params": {
+            "series": "GPS distance from first-week median",
+            "step_min_abs": 100
+          }
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "medium",
+        "note_template": "GPS position moved {dist_m:.0f} m at {start}; shorter segment excluded.",
+        "applies_to_channel": "all"
+      },
+      {
+        "id": "MD_E02",
+        "issue": "gps_date_mismatch",
+        "why": "An RMC date different from the logger date supports a clock fault; it feeds TS_C04/TS_E04 rather than producing its own row.",
+        "detect": {
+          "method": "gps_clock_offset",
+          "params": {}
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "high",
+        "emit_flag": false,
+        "note_template": "",
+        "applies_to_channel": "all"
+      }
+    ],
+    "maintenance_log": {
+      "role": "evidence_only",
+      "why": "Volunteer notes can be wrong or vague, and an unseen pack will phrase them differently; they guide where to look and enrich notes but never create a flag.",
+      "parse": {
+        "date_regex": "\\b(\\d{4}-\\d{2}-\\d{2})(?:[ T](\\d{1,2}:\\d{2}))?",
+        "station_regex": "\\bS\\d{2}\\b",
+        "keywords": {
+          "replace": [
+            "replaced",
+            "swapped",
+            "new",
+            "changed",
+            "installed"
+          ],
+          "clean": [
+            "cleaned",
+            "cleared",
+            "unblocked",
+            "clogged",
+            "blocked",
+            "snow",
+            "dust"
+          ],
+          "power": [
+            "battery",
+            "reboot",
+            "restart",
+            "power",
+            "reset"
+          ],
+          "comms": [
+            "sim",
+            "signal",
+            "upload",
+            "modem",
+            "offline"
+          ],
+          "calibration": [
+            "calibrated",
+            "calibration",
+            "not calibrated",
+            "uncalibrated"
+          ],
+          "siting": [
+            "moved",
+            "repainted",
+            "shield",
+            "relocated",
+            "tree"
+          ]
+        },
+        "keyword_to_channels": {
+          "pressure": [
+            "pressure_hpa"
+          ],
+          "barometer": [
+            "pressure_hpa"
+          ],
+          "anemometer": [
+            "wind_kmh",
+            "wind_dir_deg"
+          ],
+          "vane": [
+            "wind_dir_deg"
+          ],
+          "gauge": [
+            "rain_mm"
+          ],
+          "funnel": [
+            "rain_mm"
+          ],
+          "rain": [
+            "rain_mm"
+          ],
+          "shield": [
+            "temp_c",
+            "rh_pct"
+          ],
+          "humidity": [
+            "rh_pct"
+          ],
+          "pyranometer": [
+            "ghi_wm2"
+          ],
+          "panel": [
+            "ghi_wm2"
+          ],
+          "clock": [
+            "timestamp_utc"
+          ],
+          "battery": [
+            "timestamp_utc"
+          ]
+        }
+      },
+      "uses": [
+        "Test step_detect first at a log date for the matching station/channel (+/- 1 day).",
+        "Fill {log_ref} in note templates with ' (log DATE: short phrase)'.",
+        "Report contradictions (a note claims something the data disproves) in the note, e.g. 'log says clock right; GPS shows -6 h'."
+      ],
+      "never": [
+        "create a flag from a note alone",
+        "use a note's time as the change time without data confirmation"
+      ]
+    },
+    "keep": []
+  },
+  "structure": {
+    "_why": "Runs before everything else so the checker works on an unseen pack whose files or headers differ; every problem here is recorded, and the run continues with what is usable.",
+    "expected_files": {
+      "data": "data/<station_id>.csv",
+      "gps": "gps/<station_id>.nmea",
+      "stations": "stations.csv",
+      "notes": "maintenance_log.*"
+    },
+    "expected_columns": [
+      "timestamp_utc",
+      "temp_c",
+      "rh_pct",
+      "pressure_hpa",
+      "wind_kmh",
+      "wind_dir_deg",
+      "rain_mm",
+      "ghi_wm2"
+    ],
+    "column_aliases": {
+      "timestamp_utc": [
+        "timestamp",
+        "time",
+        "datetime",
+        "time_utc"
+      ],
+      "temp_c": [
+        "temp",
+        "temperature",
+        "air_temp_c"
+      ],
+      "rh_pct": [
+        "rh",
+        "humidity",
+        "relative_humidity"
+      ],
+      "pressure_hpa": [
+        "pressure",
+        "baro_hpa",
+        "p_hpa"
+      ],
+      "wind_kmh": [
+        "wind_speed_kmh",
+        "wind",
+        "ws_kmh"
+      ],
+      "wind_dir_deg": [
+        "wind_dir",
+        "wd_deg",
+        "wind_direction"
+      ],
+      "rain_mm": [
+        "rain",
+        "precip_mm"
+      ],
+      "ghi_wm2": [
+        "ghi",
+        "solar_wm2",
+        "irradiance"
+      ]
+    },
+    "correct": [
+      {
+        "id": "ST_C01",
+        "issue": "renamed_column",
+        "why": "A header spelled differently is the same data; mapping it through aliases loses nothing.",
+        "detect": {
+          "method": "schema_check",
+          "params": {}
+        },
+        "correction": {
+          "type": "rename",
+          "formula": "map header via column_aliases (case-insensitive, trimmed)",
+          "estimate_from": "alias table",
+          "validate": [
+            "exactly one source column maps to each expected column"
+          ]
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "high",
+        "emit_flag": false,
+        "note_template": "Column '{found}' read as {expected}."
+      }
+    ],
+    "exclude": [
+      {
+        "id": "ST_E01",
+        "issue": "missing_channel_column",
+        "why": "A station file without a channel column has no data for that channel for the whole period.",
+        "detect": {
+          "method": "schema_check",
+          "params": {}
+        },
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "high",
+        "note_template": "Column {channel} missing from the station file; no data for this channel."
+      },
+      {
+        "id": "ST_E02",
+        "issue": "missing_or_empty_station_file",
+        "why": "A station listed in stations.csv with no or an empty data file contributes nothing.",
+        "detect": {
+          "method": "schema_check",
+          "params": {}
+        },
+        "applies_to_channel": "all",
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "high",
+        "note_template": "No usable data file for this station ({reason})."
+      },
+      {
+        "id": "ST_E03",
+        "issue": "station_not_in_metadata",
+        "why": "Without stations.csv position/elevation, peer adjustment and sun checks cannot run; the data is processed with self-only checks.",
+        "detect": {
+          "method": "schema_check",
+          "params": {}
+        },
+        "applies_to_channel": "metadata",
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "high",
+        "note_template": "Station has data but no stations.csv row; position-based checks skipped (GPS position used if available)."
+      },
+      {
+        "id": "ST_E04",
+        "issue": "missing_gps_file",
+        "why": "Without GPS the clock cannot be checked against satellite time; clock checks fall back to the sun only, and no time correction is made on one source alone.",
+        "detect": {
+          "method": "schema_check",
+          "params": {}
+        },
+        "applies_to_channel": "metadata",
+        "fallback_action": "exclude",
+        "keep_if": [],
+        "confidence": "high",
+        "note_template": "No GPS sentences; clock checked against the sun only, so no time correction applied."
+      }
+    ]
+  }
+}
