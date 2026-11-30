@@ -1,0 +1,165 @@
+
+Aeron-AI-Research-Engineer-Intern-AssignmentNew.pdf
+PDF
+I ddid not understand anything
+The assignment is asking you to build a weather-station data checker. You are not being asked to train an AI model.
+I'll explain it as if you're starting from zero.
+1. First, understand the problem
+Imagine there are 8 weather stations installed at different schools and community locations.
+The Role of Modern Weather Stations in Disaster Preparedness | by xun wang | Medium
+These stations collect weather information every 10 minutes:
+Temperature
+Humidity
+Air pressure
+Wind speed
+Rainfall
+Sunlight
+GPS location
+They have collected six weeks of data.
+But there is a problem.
+Some sensors might be broken, some might be giving incorrect readings, and some readings might look strange even though they are actually correct.
+For example:
+Station
+Recorded temperature
+Possible situation
+S01
+28°C
+Normal
+S02
+29°C
+Normal
+S03
+150°C
+Probably sensor error
+S04
+27°C
+Normal
+S05
+0°C for 3 days
+Suspicious
+The company wants you to identify these problems.
+2. What exactly do you have to build?
+There are three main deliverables.
+Task 1: Build a Python program (the checker)
+You need to write a program that reads the weather data and identifies suspicious readings.
+For example:
+Temperature suddenly jumps from 25°C to 100°C.
+Humidity stays exactly at 50% for five days.
+A station stops sending data.
+GPS coordinates indicate that a station has moved.
+Rainfall values are impossible or suspicious.
+A sensor produces repeated or frozen readings.
+Your program should generate a file called flags.csv.
+Example:
+Station
+Channel
+Issue
+Action
+S03
+temp_c
+Impossible temperature
+Exclude
+S05
+humidity
+Frozen sensor readings
+Exclude
+S02
+wind
+Unusual but possible reading
+Keep
+There are three possible actions:
+Exclude: Don't use this data.
+Correct: The data has an identifiable error that you can fix.
+Keep: It looks strange, but there is evidence it might be real.
+Important: You must provide evidence for your decisions.
+Task 2: Create a one-page report
+Imagine you're explaining your findings to a retired schoolteacher who manages these eight weather stations.
+They don't understand Python or machine learning.
+They want answers to just two questions:
+Which stations have reliable data that can be used in the climate report?
+Which station should the technician visit next week?
+Your report should make these decisions easy to understand.
+You can create it as an HTML page or PDF.
+Task 3: Write DECISIONS.md
+This is where you explain your thinking.
+The company wants answers to five questions:
+The visit: Which station should the technician visit? What should they inspect during their one-hour visit?
+Your least certain decision: Which problem you identified are you least confident about? Why?
+Where AI was wrong: Show examples where ChatGPT or another AI gave you incorrect information or code.
+Next year: How would you modify your checker to handle 500 stations automatically?
+By hand: Calculate approximately when the sun reaches its highest point at station S04 on 20 March 2025, without using code or AI.
+3. What does the final submission look like?
+Your GitHub repository should look something like this:
+avadhoot-gandhe/
+│
+├── main.py
+├── requirements.txt
+├── README.md
+│
+├── flags.csv
+├── report.html
+├── DECISIONS.md
+│
+└── ai_logs/
+    └── chatgpt_conversations.pdf
+You also need a three-minute screen recording explaining your findings.
+4. How much time do you have?
+DEADLINE
+48 hours
+EXPECTED EFFORT
+10–12 hours
+Suggested breakdown
+Work
+Time
+Understand data
+1.5 hours
+Build checker
+4 hours
+Test and verify results
+2 hours
+Create report
+1 hour
+Write DECISIONS.md
+1 hour
+README and video
+1 hour
+5. What are they actually testing?
+This is the most important part.
+They are not testing whether you can write 1,000 lines of Python.
+They want to see whether you can:
+Understand messy real-world data.
+Identify actual sensor problems.
+Distinguish between bad data and unusual but genuine weather.
+Make decisions based on evidence.
+Use AI but recognise when AI is wrong.
+Explain technical findings to a non-technical person.
+For example, suppose a station reports zero wind speed for six hours.
+A basic program might automatically mark it as faulty.
+But what if there was genuinely no wind?
+You need to investigate before deciding. That's the central idea of this assignment.
+6. What I need from you next
+The assignment mentions a separate data pack containing six weeks of actual readings from eight stations. That data pack is essential. The PDF you uploaded contains the instructions, not the actual readings.
+Upload the data pack from your Aeron invitation email.
+Once you upload it, we can work through the assignment step by step, starting with understanding what each file contains. We won't write code before understanding the data.
+
+
+
+spring happens when?
+
+
+
+
+
+
+
+
+
+
+
+
+Spring generally occurs during:
+- Northern Hemisphere (India, USA, Europe): March – May.
+- Southern Hemisphere (Australia, South Africa): September – November.
+In India, spring is generally considered February to March, although seasons vary by region.
+
+For your assignment, check the dataset's specified spring date range rather than assuming March–May.

@@ -3,21 +3,108 @@ Email : avadhoot456@gmail.com
 Video: 
 Run: python check.py <pack_dir>
 
-# Weather-station data checker
 
-`check.py` reads a data pack and writes `flags.csv` (one row per problem I believe is real) into the folder you run it from.
+## Data check
 
-## Setup and run
+## 1. File Structure
+- Checks whether all required files and columns are present.
+- Handles common variations in column names.
+- Reports missing files or columns.
 
-```
-python -m venv .venv && .venv/bin/pip install -r requirements.txt   # numpy + pandas only
-.venv/bin/python check.py /path/to/pack        # the pack root, or its data/ folder
-```
+## 2. Timestamps
+- Checks for unreadable timestamps.
+- Identifies readings that do not follow the expected recording interval.
 
-- **Required:** `data/<station>.csv`.
-- **Optional:** `gps/<station>.nmea`, `stations.csv`, `maintenance_log.md`. If one is missing, the checks that need it are skipped and a note goes to stderr. The program does not crash.
-- It takes about 3 s on the 8-station pack.
-- The data pack is not in this repository (see `.gitignore`).
+## 3. Duplicate Readings
+- Finds duplicate timestamps.
+- If readings are identical, one copy is removed.
+- If readings have different values, the conflicting readings are excluded.
+
+## 4. Repeated Data Blocks
+- Detects when an entire block of data has been added twice.
+- Identical blocks are removed.
+- Blocks with different values are excluded.
+
+## 5. Missing Readings
+- Detects missing time intervals.
+- Missing readings are never filled or estimated.
+
+## 6. Clock Errors
+- Checks whether the logger's clock is ahead or behind the correct time.
+- Compares GPS time with the time when sunlight is strongest.
+- If both methods agree, timestamps are corrected.
+- If they disagree or only one method is available, the data is excluded.
+
+## 7. Station Location
+- Compares the GPS location recorded by the logger with the official station location.
+- GPS coordinates are accepted when the location is stable and the altitude matches the station details.
+
+## 8. Sensor Error Codes
+- Finds invalid sensor values such as −40°C, 85°C or −999.
+- Checks whether these values are significantly different from nearby readings.
+
+## 9. Physical Limits
+- Checks whether readings are physically reasonable.
+- Temperature limits depend on station elevation.
+- Pressure must be close to the expected value for the station's elevation.
+- Humidity cannot be negative.
+- Wind speed and rainfall cannot be negative.
+
+## 10. Stuck Sensors
+- Detects sensors that report exactly the same value for several hours even when nearby stations show changes.
+- Gaps of up to one hour are allowed.
+- Constant zero wind, zero rain and nighttime sunlight readings are allowed.
+
+## 11. Humidity Sensor Errors
+- Detects humidity readings stuck at 99.5% or higher for several hours during dry and sunny weather.
+
+## 12. Humidity Above 100%
+- Slightly higher readings during rain or fog are corrected to 100%.
+- Long periods of high humidity during genuine rain or fog are kept.
+
+## 13. Sudden Spikes
+- Finds sudden changes in readings that quickly return to normal.
+- Keeps spikes if nearby stations show the same change.
+- Also keeps genuine weather events, such as downslope windstorms, when strong winds, warming and drying occur together.
+
+## 14. Sunlight Sensor Errors
+- Checks for sunlight readings at night.
+- Detects zero readings during full daylight.
+- Identifies unusually high sunlight values.
+- Detects sensors that appear to be covered by comparing them with nearby stations.
+
+## 15. Dew Point Errors
+- Checks whether the dew point is higher than the actual air temperature, which is physically invalid.
+
+## 16. Sudden Sensor Changes (Steps)
+- Compares pressure and daytime temperature with nearby stations.
+- Detects sudden, lasting changes in sensor readings.
+- Stable changes are corrected, while unstable changes are excluded.
+
+## 17. Daytime Overheating
+- Detects temperature sensors that gradually show higher temperatures during sunny hours while nighttime readings still match nearby stations.
+- Checks maintenance records to identify when the problem may have started.
+
+## 18. Natural Station Differences
+- Checks whether a station consistently records different temperatures or pressure because of its location.
+- For example, a mountain station may naturally record lower temperatures.
+- Genuine differences are kept rather than treated as errors.
+
+## 19. Wind Speed Unit Errors
+- Detects sudden changes in wind speed caused by incorrect units.
+- Checks known conversion factors for m/s, km/h, knots and mph.
+- Corrects the affected readings when the faulty period can be identified.
+
+## 20. Wind Direction Errors
+- Detects a consistent difference in wind direction compared with nearby stations.
+- Corrects readings when a reliable rotation is identified.
+
+## 21. Blocked Rain Gauge
+- Detects a rain gauge that records little or no rainfall even when nearby stations record heavy rain.
+- Checks for sudden rainfall releases when the blockage is cleared.
+
+## 22. Unrealistic Rainfall
+- Detects extremely large rainfall readings during dry and sunny conditions that are unlikely to be genuine.
 
 ## Spring-only data and usable row ranges
 
@@ -78,34 +165,6 @@ rows are not in chronological order.
    - choose which side of a step is faulty,
    - test a logged date as the start of a drift,
    - quote context in notes.
-
-## What each check does
-
-| Area | Check | Action |
-|---|---|---|
-| Structure | Finds files by pattern, accepts common column-name variants, and reports a missing file or column | exclude |
-| Timestamps | Unreadable timestamps; readings off the logging grid | exclude |
-| Timestamps | Duplicates: identical copies are dropped, conflicting ones excluded | correct / exclude |
-| Timestamps | A block of data appended a second time: dropped if identical to the original, excluded if different | correct / exclude |
-| Timestamps | Gaps (never filled in) | exclude |
-| Clock | The logger's offset from GPS time (from `$GPRMC` sentences with valid checksums) is compared with the offset implied by when sunlight peaks. Without a position, the comparison is with the other stations' sunlight. When both agree, the data is shifted and the note says whether the offset equals local time (DST-aware). When they disagree, or only one exists, the data is excluded. | correct / exclude |
-| Position | The median GPS position is compared with `stations.csv`. GPS is used when its altitude matches the sheet elevation and it barely moves. | correct / exclude |
-| Error codes | Isolated values such as −40/85 °C or −999 that stand far from the readings around them | exclude |
-| Physical range | Temperature limits by elevation; pressure within ±60 hPa of the value expected for the station's elevation; humidity below 0; negative wind or rain | exclude |
-| Stuck sensor | The same value repeated for hours while neighbours vary. Gaps of up to 1 h are bridged. Calm wind, dry rain and night sunlight are allowed to stay constant. | exclude |
-| Humidity | Pinned at or above 99.5% for hours in dry, sunny conditions | exclude |
-| Humidity | A few readings slightly above 100% during rain or fog are clipped to 100%; long saturation in real rain or fog | correct / keep |
-| Spikes | Short jumps that return to normal. Kept if most neighbours saw the same jump within 3 h, or if strong wind, warming and drying arrive together (a downslope windstorm). | exclude / keep |
-| Sunlight | Light while the sun is more than 5° below the horizon, zero in full daylight, readings above 1.3× the clear-sky limit (the limit is scaled for elevation), and a sensor covered compared with neighbours | exclude |
-| Dew point | Dew point above air temperature | exclude |
-| Steps | Pressure and daytime temperature are compared with neighbours, with each neighbour's fixed level difference removed. A stable step is corrected by subtracting it from the faulty side; an unstable one is excluded. | correct / exclude |
-| Daytime overheating | Sunlit readings drift away from neighbours while nights still agree. A "flat, then rising" line is fitted, and a logged visit to the shield is tried as the start date. | exclude |
-| Site difference | A station that differs from its neighbours steadily, with no step, for example a colder mountain site | keep |
-| Wind units | The station-to-neighbour speed ratio steps by a known factor (×3.6 for m/s, ×1.852 for knots, ×1.609 for mph). Either side of the change can be the faulty one. Neighbours' own unit errors are undone first. | correct / exclude |
-| Wind direction | A steady rotation compared with neighbours | correct / exclude |
-| Rain | A blocked gauge: almost nothing on rainy days when nearby stations got a lot, often followed by a sudden release when it is cleared | exclude |
-| Rain | Impossible bursts in dry, sunny air | exclude |
-| Output | Nearby rows are merged into episodes. When 3 or more channels fail together, they are written as one `all` row. | — |
 
 ## Assumptions
 
